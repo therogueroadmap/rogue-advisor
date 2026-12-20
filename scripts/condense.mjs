@@ -1,0 +1,415 @@
+// Builds the advisor's context packet from a Claude Code JSONL transcript.
+// Deterministic: no model is called.
+//
+// CLI usage (to test or compare):
+//   node condense.mjs <transcript.jsonl> --moment plan|stuck|pivot|final
+//        [--mode condensed|full] [--cwd <dir>] [--out <dir>]
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+// ---------------------------------------------------------------------------
+// 1. Reading the transcript
+// ---------------------------------------------------------------------------
+// The transcript format is not a public API. Each line is a JSON object with a
+// `type` ("user", "assistant", "system", ...) and, for messages, a `message` in
+// the shape of the Anthropic API: { role, content }, where content is text or a
+// list of text / thinking / tool_use / tool_result blocks.
+// The reader is tolerant: it skips anything it does not recognize.
+
+const REMINDER_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
+
+function textOf(content) {
+  if (content == null) return '';
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map((b) => {
+      if (typeof b === 'string') return b;
+      if (b && b.type === 'text') return b.text || '';
+      if (b && b.type === 'image') return '[image]';
+      if (b && b.type === 'document') return '[document]';
+      return '';
+    }).filter(Boolean).join('\n');
+  }
+  if (typeof content === 'object' && content.text) return content.text;
+  return '';
+}
+
+export function parseTranscript(file) {
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch { return { events: [], bytes: 0 }; }
+  const events = [];
+  const seenTool = new Set();
+  const seenText = new Set();
+  const toolById = new Map();
+  let n = 0;
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    let o;
+    try { o = JSON.parse(line); } catch { continue; }
+    if (o.isSidechain) continue; // subagent messages
+    const ts = o.timestamp || null;
+
+    if (o.type === 'system' && (o.subtype === 'compact_boundary' || /compact/i.test(o.content || ''))) {
+      events.push({ kind: 'compact', ts, text: 'The session was compacted at this point.' });
+      continue;
+    }
+    if (o.type !== 'user' && o.type !== 'assistant') continue;
+    const msg = o.message || {};
+    const content = msg.content;
+
+    if (o.type === 'user') {
+      if (o.isCompactSummary) {
+        events.push({ kind: 'summary', ts, text: textOf(content) });
+        continue;
+      }
+      if (Array.isArray(content)) {
+        for (const b of content) {
+          if (b && b.type === 'tool_result') {
+            const tool = toolById.get(b.tool_use_id) || null;
+            events.push({
+              kind: 'result', ts, id: b.tool_use_id, isError: !!b.is_error,
+              text: textOf(b.content), tool,
+            });
+          }
+        }
+      }
+      if (o.isMeta) continue;
+      const t = textOf(Array.isArray(content) ? content.filter((b) => b && b.type !== 'tool_result') : content)
+        .replace(REMINDER_RE, '').trim();
+      if (t) events.push({ kind: 'user', ts, text: t, n: ++n });
+      continue;
+    }
+
+    // assistant
+    const blocks = Array.isArray(content) ? content : [{ type: 'text', text: textOf(content) }];
+    blocks.forEach((b, i) => {
+      if (!b) return;
+      if (b.type === 'text' && b.text && b.text.trim()) {
+        const key = (msg.id || '') + ':' + i + ':' + b.text.length + ':' + b.text.slice(0, 40);
+        if (seenText.has(key)) return;
+        seenText.add(key);
+        events.push({ kind: 'assistant', ts, text: b.text.trim() });
+      } else if (b.type === 'thinking' && b.thinking && b.thinking.trim()) {
+        const key = 'th:' + (msg.id || '') + ':' + i + ':' + b.thinking.length;
+        if (seenText.has(key)) return;
+        seenText.add(key);
+        events.push({ kind: 'thinking', ts, text: b.thinking.trim() });
+      } else if (b.type === 'tool_use') {
+        if (seenTool.has(b.id)) return;
+        seenTool.add(b.id);
+        const ev = { kind: 'tool', ts, id: b.id, name: b.name, input: b.input || {} };
+        toolById.set(b.id, ev);
+        events.push(ev);
+      }
+    });
+  }
+  return { events, bytes: Buffer.byteLength(raw) };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Trimming, with a reference to the full material
+// ---------------------------------------------------------------------------
+
+class Cutter {
+  constructor(enabled) { this.enabled = enabled; this.sections = []; }
+  cut(text, limit, headShare = 0.6) {
+    text = text == null ? '' : String(text);
+    if (!this.enabled || text.length <= limit) return text;
+    const id = 'R' + (this.sections.length + 1);
+    this.sections.push({ id, text });
+    const head = Math.floor(limit * headShare);
+    const tail = limit - head;
+    const omitted = text.length - head - tail;
+    return text.slice(0, head) +
+      `\n[… trimmed ${id}: ${omitted} of ${text.length} characters omitted; full text under "=== ${id} ===" in the full material …]\n` +
+      text.slice(text.length - tail);
+  }
+}
+
+const TEST_RE = /\b(test|tests|pytest|jest|vitest|mocha|junit|mvn\s+(-\S+\s+)*(test|verify|install)|gradlew?\s+(\S+\s+)*(test|check|build)|go\s+test|cargo\s+test|dotnet\s+test|flutter\s+test|npm\s+(run\s+)?(test|ci)|yarn\s+test|pnpm\s+test|ng\s+test|tsc\b|eslint|lint)\b/i;
+
+const EDIT_TOOLS = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
+
+function shortArg(ev) {
+  const i = ev.input || {};
+  const v = i.command || i.file_path || i.path || i.pattern || i.url || i.query || i.description || i.prompt || '';
+  const s = String(v).replace(/\s+/g, ' ');
+  return s.length > 140 ? s.slice(0, 140) + '…' : s;
+}
+
+function renderInput(ev, cutter, limitPerField) {
+  const clone = {};
+  for (const [k, v] of Object.entries(ev.input || {})) {
+    clone[k] = typeof v === 'string' ? cutter.cut(v, limitPerField) : v;
+  }
+  let s = JSON.stringify(clone, null, 0);
+  if (cutter.enabled && s.length > limitPerField * 3) s = cutter.cut(s, limitPerField * 3);
+  return s;
+}
+
+// Character limits per kind of event.
+const LIMITS = {
+  plan:   { thinking: 6000, assistant: 4000, input: 800, result: 1500, error: 6000 },
+  detail: { thinking: 6000, assistant: 4000, input: 2000, result: 1200, error: 8000 },
+  tight:  { thinking: 2500, assistant: 2000, input: 400, result: 500, error: 3000 },
+  none:   { thinking: Infinity, assistant: Infinity, input: Infinity, result: Infinity, error: Infinity },
+};
+
+function renderEvent(ev, cutter, L) {
+  switch (ev.kind) {
+    case 'user': return `\n### User (message ${ev.n})\n${ev.text}\n`;
+    case 'summary': return `\n### Compaction summary (written by Claude Code)\n${cutter.cut(ev.text, 4000)}\n`;
+    case 'compact': return `\n— ${ev.text} —\n`;
+    case 'assistant': return `\n[Executor] ${cutter.cut(ev.text, L.assistant)}\n`;
+    case 'thinking': return `\n[Executor reasoning] ${cutter.cut(ev.text, L.thinking)}\n`;
+    case 'tool': return `\n[Call ${ev.name} ${ev.id ? ev.id.slice(-6) : ''}] ${renderInput(ev, cutter, L.input)}\n`;
+    case 'result': {
+      const tag = ev.isError ? 'ERROR' : 'ok';
+      const limit = ev.isError ? L.error : L.result;
+      const body = ev.text ? cutter.cut(ev.text, limit, ev.isError ? 0.5 : 0.6) : '(no output)';
+      return `[Result ${ev.id ? ev.id.slice(-6) : ''} · ${tag} · ${ev.text.length} chars]\n${body}\n`;
+    }
+    default: return '';
+  }
+}
+
+function oneLiner(ev) {
+  if (ev.kind === 'tool') return `- ${ev.name}: ${shortArg(ev)}`;
+  if (ev.kind === 'result' && ev.isError) return `  ↳ ERROR: ${ev.text.replace(/\s+/g, ' ').slice(0, 160)}`;
+  return null;
+}
+
+function errorSignature(text) {
+  return (text || '').split('\n').find((l) => l.trim()) // first non-empty line
+    ?.replace(/[^\s:()'"]*[\\/][^\s:()'"]*/g, '<path>')
+    .replace(/0x[0-9a-f]+/gi, '<hex>')
+    .replace(/\d+/g, '<n>')
+    .trim()
+    .slice(0, 160) || '(empty error)';
+}
+
+function git(cwd, args, max = 2_000_000) {
+  try {
+    return execFileSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8', maxBuffer: max, timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch { return null; }
+}
+
+function gitSection(cwd, cutter) {
+  if (!cwd || git(cwd, ['rev-parse', '--is-inside-work-tree']) === null) return null;
+  const out = [];
+  const status = git(cwd, ['status', '--porcelain']) || '';
+  out.push('#### git status --porcelain\n```\n' + (status.trim() || '(no changes)') + '\n```');
+  const hasHead = git(cwd, ['rev-parse', '--verify', 'HEAD']) !== null;
+  const diff = hasHead ? git(cwd, ['diff', 'HEAD']) : ((git(cwd, ['diff', '--cached']) || '') + (git(cwd, ['diff']) || ''));
+  if (diff && diff.trim()) out.push('#### git diff' + (hasHead ? ' HEAD' : '') + '\n```diff\n' + cutter.cut(diff, 40000, 0.7) + '\n```');
+  // New untracked files: their content does not show up in git diff.
+  const untracked = status.split('\n').filter((l) => l.startsWith('?? ')).map((l) => l.slice(3).trim());
+  let budget = 30000;
+  for (const rel of untracked.slice(0, 15)) {
+    const abs = path.join(cwd, rel.replace(/^"|"$/g, ''));
+    try {
+      const st = fs.statSync(abs);
+      if (!st.isFile() || st.size > 200000) { out.push(`#### New: ${rel} (${st.isFile() ? st.size + ' bytes, not included' : 'folder'})`); continue; }
+      const txt = fs.readFileSync(abs, 'utf8');
+      if (/\u0000/.test(txt)) { out.push(`#### New: ${rel} (binary)`); continue; }
+      const piece = cutter.cut(txt, Math.min(8000, Math.max(800, budget)));
+      budget -= piece.length;
+      out.push(`#### New: ${rel}\n\`\`\`\n${piece}\n\`\`\``);
+    } catch { /* ignore */ }
+  }
+  return out.join('\n\n');
+}
+
+// ---------------------------------------------------------------------------
+// 3. Packets per moment
+// ---------------------------------------------------------------------------
+
+function userBlock(events) {
+  const users = events.filter((e) => e.kind === 'user' || e.kind === 'summary');
+  if (!users.length) return '## User requests\n(none found in the transcript)\n';
+  return '## User requests (complete)\n' + users.map((e) =>
+    e.kind === 'summary' ? `\n### Compaction summary\n${e.text}\n` : `\n### Message ${e.n}\n${e.text}\n`).join('');
+}
+
+function walkthrough(events, cutter, L, title = '## Session walkthrough') {
+  return title + '\n' + events.filter((e) => e.kind !== 'user').map((e) => renderEvent(e, cutter, L)).join('');
+}
+
+function compactList(events, title) {
+  const lines = events.map(oneLiner).filter(Boolean);
+  return lines.length ? `${title}\n${lines.join('\n')}\n` : '';
+}
+
+function lastUserIndex(events) {
+  for (let i = events.length - 1; i >= 0; i--) if (events[i].kind === 'user') return i;
+  return -1;
+}
+
+function repeatedErrors(events) {
+  const counts = new Map();
+  for (const e of events) if (e.kind === 'result' && e.isError) {
+    const s = errorSignature(e.text);
+    counts.set(s, (counts.get(s) || 0) + 1);
+  }
+  const rows = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  if (!rows.length) return '## Errors\nNo tool result is marked as an error.\n';
+  return '## Errors grouped by signature (first line, normalized)\n' +
+    rows.map(([s, c]) => `- ${c}× ${s}`).join('\n') + '\n';
+}
+
+function stuckWindow(events) {
+  const errIdx = [];
+  events.forEach((e, i) => { if (e.kind === 'result' && e.isError) errIdx.push(i); });
+  if (!errIdx.length) return Math.max(0, events.length - 30);
+  const firstOfLast = errIdx[Math.max(0, errIdx.length - 4)];
+  let start = firstOfLast;
+  // Step back to include the calls and reasoning that led to it.
+  let back = 0;
+  while (start > 0 && back < 4) { start--; if (events[start].kind !== 'result') back++; }
+  return start;
+}
+
+function header(moment, mode, meta) {
+  return [
+    `# Advisor packet — moment: ${moment}`,
+    '',
+    `Built by a script from the transcript, with no model (${mode} mode). Everything below is quoted material from the session.`,
+    meta.cwd ? `Working directory: ${meta.cwd}` : null,
+    meta.branch ? `Git branch: ${meta.branch}` : null,
+    `Session events: ${meta.counts}`,
+    '',
+  ].filter((l) => l !== null).join('\n');
+}
+
+export function buildPacket({ events, moment = 'plan', mode = 'condensed', cwd = null }) {
+  const condensed = mode !== 'full';
+  const cutter = new Cutter(condensed);
+  const counts = (() => {
+    const c = { user: 0, tool: 0, result: 0, error: 0 };
+    for (const e of events) {
+      if (e.kind === 'user') c.user++;
+      if (e.kind === 'tool') c.tool++;
+      if (e.kind === 'result') { c.result++; if (e.isError) c.error++; }
+    }
+    return `${c.user} user messages, ${c.tool} tool calls, ${c.error} errors`;
+  })();
+  const branch = cwd ? (git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']) || '').trim() || null : null;
+  const parts = [header(moment, condensed ? 'condensed' : 'full', { cwd, branch, counts })];
+
+  if (!condensed) {
+    // Full mode: the whole session, untrimmed. Used to compare costs.
+    parts.push(userBlock(events));
+    parts.push(walkthrough(events, cutter, LIMITS.none));
+    if (moment === 'final') { const g = gitSection(cwd, cutter); if (g) parts.push('## Repository changes\n' + g); }
+    return finish(parts, cutter);
+  }
+
+  parts.push(userBlock(events));
+
+  if (moment === 'plan') {
+    // Task and exploration. In a long session the oldest part is trimmed harder.
+    const recentFrom = Math.max(0, events.length - 40);
+    const older = events.slice(0, recentFrom);
+    const recent = events.slice(recentFrom);
+    if (older.length) parts.push(walkthrough(older, cutter, LIMITS.tight, '## Earlier walkthrough (trimmed harder)'));
+    parts.push(walkthrough(recent, cutter, LIMITS.plan, older.length ? '## Recent walkthrough' : '## Session walkthrough'));
+  } else if (moment === 'stuck' || moment === 'pivot') {
+    parts.push(repeatedErrors(events));
+    const start = stuckWindow(events);
+    if (moment === 'pivot') {
+      // The original plan: the first reasoning or text after the last request.
+      const lu = lastUserIndex(events);
+      const firstPlan = events.slice(lu + 1).find((e) => e.kind === 'thinking' || e.kind === 'assistant');
+      if (firstPlan) parts.push('## Executor\'s initial approach after the last request\n' + cutter.cut(firstPlan.text, 6000) + '\n');
+    }
+    parts.push(compactList(events.slice(0, start), '## Earlier walkthrough (one line per call)'));
+    parts.push(walkthrough(events.slice(start), cutter, LIMITS.detail, '## History of the problem and the attempts (detailed)'));
+  } else if (moment === 'final') {
+    // Requirements (above), the executor's closing words, changes, tests.
+    let lastTool = -1;
+    events.forEach((e, i) => { if (e.kind === 'tool') lastTool = i; });
+    const closing = events.slice(lastTool + 1).filter((e) => e.kind === 'assistant' || e.kind === 'thinking');
+    const lastTexts = closing.length ? closing : events.filter((e) => e.kind === 'assistant').slice(-2);
+    if (lastTexts.length) parts.push('## What the executor said last\n' + lastTexts.map((e) => renderEvent(e, cutter, LIMITS.detail)).join(''));
+
+    const touched = new Map();
+    for (const e of events) if (e.kind === 'tool' && EDIT_TOOLS.includes(e.name)) {
+      const f = e.input.file_path || e.input.notebook_path || '(no path)';
+      touched.set(f, (touched.get(f) || 0) + 1);
+    }
+    if (touched.size) parts.push('## Files touched with edit tools\n' + [...touched].map(([f, c]) => `- ${f} (${c} ${c === 1 ? 'time' : 'times'})`).join('\n') + '\n');
+
+    const g = gitSection(cwd, cutter);
+    if (g) parts.push('## Repository changes\n' + g + '\n');
+    else {
+      const edits = events.filter((e) => e.kind === 'tool' && EDIT_TOOLS.includes(e.name));
+      parts.push('## Changes (not a git repository; the edits are shown)\n' + edits.map((e) => renderEvent(e, cutter, LIMITS.detail)).join(''));
+    }
+
+    const tests = [];
+    for (const e of events) {
+      if (e.kind === 'result' && e.tool && ['Bash', 'PowerShell'].includes(e.tool.name) && TEST_RE.test(e.tool.input.command || '')) tests.push(e);
+    }
+    if (tests.length) {
+      parts.push('## Tests and checks (last 3)\n' + tests.slice(-3).map((e) =>
+        `\n[Command] ${e.tool.input.command}\n[Result · ${e.isError ? 'ERROR' : 'ok'} · ${e.text.length} chars]\n${cutter.cut(e.text, e.isError ? 8000 : 4000, 0.25)}\n`).join(''));
+    } else {
+      parts.push('## Tests and checks\nNo test, build or lint command was found in the session.\n');
+    }
+
+    const recentErrors = events.slice(-20).filter((e) => e.kind === 'result' && e.isError);
+    if (recentErrors.length) parts.push('## Errors in the last 20 events\n' + recentErrors.map((e) => renderEvent(e, cutter, LIMITS.detail)).join(''));
+    parts.push(compactList(events, '## Full walkthrough (one line per call)'));
+  }
+
+  return finish(parts, cutter);
+}
+
+function finish(parts, cutter) {
+  const packet = parts.filter(Boolean).join('\n');
+  const full = cutter.sections.length
+    ? '# Full material of the trimmed sections\n\n' + cutter.sections.map((s) => `=== ${s.id} ===\n${s.text}\n`).join('\n')
+    : '# Full material\n\nNothing was trimmed in this packet.\n';
+  return { packet, full, trimmed: cutter.sections.length };
+}
+
+export function estimateTokens(chars) {
+  // Approximation: about 3.6 characters per token in mixed prose and code.
+  return Math.ceil(chars / 3.6);
+}
+
+// Renders the whole session untrimmed: the cost reference for the
+// "full transcript" even when the mode is condensed.
+export function fullRenderChars(events) {
+  return buildPacket({ events, moment: 'plan', mode: 'full', cwd: null }).packet.length;
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
+  const args = process.argv.slice(2);
+  const file = args.find((a) => !a.startsWith('--'));
+  const opt = (k, d) => { const i = args.indexOf('--' + k); return i >= 0 ? args[i + 1] : d; };
+  if (!file) {
+    console.error('Usage: node condense.mjs <transcript.jsonl> --moment plan|stuck|pivot|final [--mode condensed|full] [--cwd dir] [--out dir]');
+    process.exit(1);
+  }
+  const { events, bytes } = parseTranscript(file);
+  const moment = opt('moment', 'plan');
+  const res = buildPacket({ events, moment, mode: opt('mode', 'condensed'), cwd: opt('cwd', null) });
+  const outDir = opt('out', null);
+  if (outDir) {
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(path.join(outDir, `packet-${moment}.md`), res.packet);
+    fs.writeFileSync(path.join(outDir, `full-${moment}.md`), res.full);
+  } else {
+    process.stdout.write(res.packet);
+  }
+  const fullChars = fullRenderChars(events);
+  console.error(`transcript: ${bytes} bytes · packet: ${res.packet.length} chars (~${estimateTokens(res.packet.length)} tokens) · whole session: ${fullChars} chars (~${estimateTokens(fullChars)} tokens) · trims: ${res.trimmed}`);
+}

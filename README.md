@@ -1,0 +1,154 @@
+# rogue-advisor
+
+A replacement for the Claude Code advisor: a reviewer on a stronger model than the main one, consulted at key moments, that returns short guidance. Instead of the whole conversation, it reads a packet that a script condenses for the moment of the consultation.
+
+## What's in it
+
+| Piece | File | What it does |
+|---|---|---|
+| Subagent | `agents/advisor.md` | Read-only reviewer (Read, Grep, Glob). Answers with `VERDICT: CONTINUE`, `ADJUST` or `CHANGE` and guidance of about 80 words. |
+| Timing rules | injected at session start, or `CLAUDE.advisor.md` | When to consult, adapted from the block Anthropic publishes for its advisor tool. |
+| Write gate | `PreToolUse` hook | Denies the first write of the session (Edit, Write, MultiEdit, NotebookEdit or a state-changing command) until there has been a consultation. |
+| Final review | `Stop` hook | If there were writes since the last consultation, asks for a `moment: final` consultation before finishing. It asks only once. |
+| Condensed packet | `scripts/condense.mjs` | Reads the JSONL transcript and builds the context for the moment, with no model. |
+| Log and report | `scripts/report.mjs`, `report` skill | One line per consultation with tokens, moment and verdict, to compare condensed and full mode. |
+
+## How a consultation works
+
+1. The executor calls the Agent tool with `subagent_type: "rogue-advisor:advisor"` and a prompt that only names the moment, such as `moment: plan`.
+2. The `PreToolUse` hook on Agent reads the transcript (`transcript_path`, which Claude Code passes to every hook), builds the packet and saves it in the session's scratchpad.
+3. The hook replaces the prompt with a fixed one that holds the paths of the packet and of the full material, and sets the configured model. Any question the executor wrote is discarded: the advisor judges the evidence, not the executor's doubt.
+4. The advisor reads the packet, opens what was trimmed only when it needs to, and answers.
+5. The `SubagentStop` and `PostToolUse` hooks log the run's real tokens, its duration and the verdict.
+
+When the executor names no moment, the plugin uses the one a hook asked for (plan after a gate block, final after the stop hook) or infers it: no writes yet is plan; 2 or more errors in the last 8 results is stuck; otherwise pivot. Spanish names (`momento: atascado`, `cambio`) are accepted too.
+
+## What the packet holds for each moment
+
+Every packet carries the user's messages and the errors in full (up to 6,000 to 8,000 characters). Long outputs are cut to their start and end with a marker `[… trimmed R7 …]`, and the complete text goes to the full-material file under `=== R7 ===`.
+
+| Moment | Content |
+|---|---|
+| `plan` | Requests, the executor's reasoning, every call with its arguments and the trimmed results. In a long session the oldest part is trimmed harder. |
+| `stuck` | Errors grouped by signature, one line per call before the problem, and the detailed history of the attempts. |
+| `pivot` | Same as stuck, plus the executor's initial approach after the last request. |
+| `final` | The executor's last words, the files touched, `git status`, `git diff HEAD`, the content of new untracked files, the last 3 test or lint runs (with their full ending, where failures are) and recent errors. |
+
+`test/sample-output/` has packets generated from a sample session.
+
+## Requirements
+
+- Claude Code 2.1.271 or later (fixed-option settings need it).
+- Node.js 18 or later on the `PATH` (`node.exe` on Windows). The native Claude Code installer does not ship Node, so check with `node --version`.
+
+The scripts are JavaScript modules (`.mjs`) with no dependencies, so they run the same on Windows and Linux and start fast on every hook. The hooks use exec form (`"command": "node"` with `args`), which needs no shell for paths under `${CLAUDE_PLUGIN_ROOT}`.
+
+## Install
+
+The plugin is not in the [The Rogue Roadmap catalog](https://github.com/therogueroadmap/marketplace) yet. To try it from a clone, for one session:
+
+```text
+claude --plugin-dir /path/to/rogue-advisor
+```
+
+If the built-in advisor is still on, turn it off while you try this one, so there are not two reviewers at once.
+
+## Configuration
+
+The options show up at install time, in `/config` and with `/plugin configure`:
+
+| Option | Values | Default | Purpose |
+|---|---|---|---|
+| `advisor_model` | `opus`, `fable`, `sonnet` | `opus` | The advisor's model. |
+| `packet_mode` | `condensed`, `full` | `condensed` | `full` passes the whole session untrimmed, to measure. |
+| `enforce` | on / off | on | Turns on the first-write gate and the final review. |
+| `gate_scope` | `session`, `prompt` | `session` | `prompt` asks for a consultation again after each of your messages. |
+| `inject_rules` | on / off | on | Injects the timing rules at the start of each session. |
+| `max_words` | 40 to 400 | 100 | Soft limit of the guidance. The advisor is asked for 80% of it, as Anthropic recommends. |
+
+### Choosing the model
+
+The advisor only helps if it is stronger than the executor. Per the subagent docs, an alias in the same family as the main session runs on the same version: if you work with Opus and pick `opus`, the advisor is the same model. With Opus as the main model, pick `fable`. With Sonnet, `opus` is enough. Fable uses far more of your plan than Opus and has its own weekly limit, so check the report after a few tasks.
+
+The hook sets the model on every call, above the subagent's `model` field. If you turned on `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, that setting wins over the plugin.
+
+### Rules in CLAUDE.md instead of injected
+
+Injection at session start works with no setup. If you prefer the rules in sight, copy `CLAUDE.advisor.md` into the project's `CLAUDE.md` and turn off `inject_rules`, so they are not there twice.
+
+### Turning it off for a while
+
+Set `enforce` off, or start Claude Code with `ADVISOR_DISABLE=1`. The subagent stays available for manual consultations.
+
+## Measuring whether the condensed packet pays off
+
+Each consultation writes two lines to `log/consultations.jsonl` in the plugin's data folder (`~/.claude/plugins/data/<plugin id>/`):
+
+- At the start: moment, where the moment came from, mode, packet size, estimated tokens of the packet and of the whole session, number of trims.
+- At the end: verdict, whether it suggested a change of course (ADJUST or CHANGE), the model that ran, duration and the real tokens of the whole advisor run, summed from its own transcript.
+
+The advisor's answer is saved next to the packet, in the session's scratchpad.
+
+Ask Claude for the advisor report, or run it yourself:
+
+```text
+node scripts/report.mjs
+node scripts/report.mjs list
+node scripts/report.mjs mark <id> yes
+node scripts/report.mjs --csv > consultations.csv
+```
+
+A suggested change is not proof that the advice helped. That is what `mark` is for: after a task, record `yes` or `no` for whether the advice really changed what the executor did.
+
+A fair comparison:
+
+1. Run 5 to 10 normal tasks in `condensed` mode and mark each consultation.
+2. Switch `packet_mode` to `full` and run tasks of similar size.
+3. Compare real tokens per consultation and the share of consultations that changed course. If condensed costs clearly less and changes course about as often, it pays off.
+
+Estimated tokens use about 3.6 characters per token; real tokens come from the usage the API reports.
+
+## What is verified and what is not
+
+Checked against the official Claude Code documentation (hooks, plugins, subagents):
+
+- Every hook receives `transcript_path`, `session_id`, `cwd` and, in recent versions, `scratchpad_dir`.
+- `PreToolUse` can deny a call and also rewrite its arguments with `updatedInput`, which is how the plugin changes the prompt and model of the Agent call.
+- `Stop` blocks finishing with `decision: "block"`, and `SubagentStop` provides `agent_transcript_path`.
+- Plugin options reach the hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`.
+
+Tested: `test/run-tests.mjs` (67 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence and the report. `claude plugin validate` passes.
+
+Not verified yet:
+
+- **The JSONL transcript format** is not a public API. The reader follows the shape of API messages (text, thinking, tool_use and tool_result blocks) and skips what it does not recognize, but it was tested with a constructed transcript, not a real one. Open a packet generated in a real session first.
+- **Transcript lag**: Claude Code writes the transcript asynchronously, so the last part of the current turn can be missing. The hook waits 0.4 seconds before reading it.
+- **A real session end to end** has not been run: the gate, the prompt rewrite and the log were tested by calling the hooks with inputs shaped as Claude Code documents them.
+- **Read permissions**: the packet goes to the session's scratchpad. If your version does not report one, it goes to the plugin's data folder, and the advisor might ask for permission to read it. If so, add the rule `Read(~/.claude/plugins/data/**)`.
+- **State-changing commands**: the list of read-only commands is a heuristic. When in doubt, a command counts as a write.
+
+## Differences from the original advisor
+
+- The original also saw the system prompt and tool definitions; this one sees the requests, reasoning, calls and results, plus the code if it opens it.
+- No advisor-side cache. The packet is what keeps each consultation cheaper.
+- The executor cannot ask it questions, by design: the hook discards its text.
+- The write gate applies only to the main session, not inside other subagents.
+- If the executor still has not consulted after 3 blocks in a row, the write goes through and is logged, so the session never locks up.
+
+To condense any real transcript by hand and look at the result:
+
+```text
+node scripts/condense.mjs <transcript.jsonl> --moment final --cwd <repo> --out out
+```
+
+Transcripts live in `~/.claude/projects/<project-folder>/<session-id>.jsonl`.
+
+Version 0.1.0.
+
+## Status
+
+Experimental. It works in tests; it has not run in a real Claude Code session yet.
+
+## License
+
+MIT

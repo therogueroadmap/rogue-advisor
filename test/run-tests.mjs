@@ -1,0 +1,164 @@
+// rogue-advisor tests: condenser, command classification and the hooks end to end.
+//   node test/run-tests.mjs
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { makeFixture } from './make-fixture.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const scripts = path.join(here, '..', 'scripts');
+const { parseTranscript, buildPacket } = await import(path.join(scripts, 'condense.mjs'));
+const { isStateChangingCommand, parseMoment } = await import(path.join(scripts, 'lib.mjs'));
+
+let pass = 0, fail = 0;
+function ok(cond, name) {
+  if (cond) { pass++; console.log('  ✓ ' + name); } else { fail++; console.log('  ✗ ' + name); }
+}
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'advisor-test-'));
+const { transcript, repo } = makeFixture(path.join(tmp, 'fixture'));
+const { events } = parseTranscript(transcript);
+
+console.log('Reading the transcript');
+ok(events.some((e) => e.kind === 'user' && e.text.includes('Change finalPrice')), 'reads the user request');
+ok(!events.some((e) => e.text && e.text.includes('Internal reminder')), 'strips system reminders');
+ok(!events.some((e) => e.text && e.text.includes('SUBAGENT TEXT')), 'skips subagent messages');
+ok(!events.some((e) => e.kind === 'user' && e.text.includes('command-caveat')), 'skips meta messages');
+ok(events.filter((e) => e.kind === 'result' && e.isError).length === 3, 'finds the 3 errors');
+
+console.log('Packet "plan"');
+const plan = buildPacket({ events, moment: 'plan', cwd: repo });
+ok(plan.packet.includes('Do not change the public signature more than necessary.'), 'complete user request');
+ok(plan.packet.includes('First I look at price.ts'), 'includes the executor reasoning');
+ok(plan.packet.includes('trimmed R') && plan.trimmed > 0, 'trims the long read');
+const r1 = plan.packet.match(/trimmed (R\d+)/)[1];
+ok(plan.full.includes(`=== ${r1} ===`) && plan.full.includes('filler line number 200'), 'the full material holds what was trimmed');
+ok(plan.packet.includes('Received: 115.00000000000001'), 'errors are complete');
+
+console.log('Packet "stuck"');
+const stuck = buildPacket({ events, moment: 'stuck', cwd: repo });
+ok(/3× FAIL/.test(stuck.packet), 'groups the repeated error by signature');
+ok(stuck.packet.includes('Attempt 1') && stuck.packet.includes('Attempt 3'), 'includes the attempts');
+ok(stuck.packet.includes('Earlier walkthrough (one line per call)'), 'summarizes what came before');
+
+console.log('Packet "pivot"');
+const change = buildPacket({ events, moment: 'pivot', cwd: repo });
+ok(change.packet.includes("Executor's initial approach"), 'includes the initial approach');
+
+console.log('Packet "final"');
+const fin = buildPacket({ events, moment: 'final', cwd: repo });
+ok(fin.packet.includes('Done: finalPrice takes a rate'), 'includes the executor closing words');
+ok(fin.packet.includes('git diff HEAD') && fin.packet.includes('+  return Math.round'), 'includes the diff');
+ok(fin.packet.includes('New: src/price.test.ts'), 'includes the new untracked file');
+ok(fin.packet.includes('Tests and checks') && fin.packet.includes('Tests: 301 passed'), 'includes the test output with its end');
+ok(fin.packet.includes('src/price.ts (2 times)'), 'lists the touched files');
+
+console.log('Full mode');
+const full = buildPacket({ events, moment: 'plan', mode: 'full', cwd: repo });
+ok(full.trimmed === 0 && full.packet.includes('filler line number 200'), 'trims nothing');
+ok(full.packet.length > plan.packet.length, `is longer (${full.packet.length} versus ${plan.packet.length} characters)`);
+
+console.log('Command classification');
+const ro = ['ls -la', 'git status', 'git -C repo diff HEAD', 'cat a.txt | grep x', 'find . -name "*.ts"', 'node --version', 'rg foo src', 'git log --oneline -5', 'echo hola 2>&1', 'grep -r x . > /dev/null', 'Get-ChildItem'];
+const rw = ['npm install', 'rm -rf build', 'echo x > a.txt', 'git commit -m x', 'sed -i s/a/b/ f', 'find . -delete', 'mvn test', 'git push', 'ls && touch b', 'cat a | tee b', 'python3 script.py'];
+for (const c of ro) ok(!isStateChangingCommand(c), `read-only: ${c}`);
+for (const c of rw) ok(isStateChangingCommand(c), `changes state: ${c}`);
+
+console.log('Moment names');
+ok(parseMoment('moment: stuck') === 'stuck', 'reads moment: stuck');
+ok(parseMoment('momento: atascado') === 'stuck', 'accepts the Spanish name');
+ok(parseMoment('nothing here') === null, 'returns null without a moment');
+
+console.log('Hooks end to end');
+const data = path.join(tmp, 'data');
+const scratch = path.join(tmp, 'scratch');
+fs.mkdirSync(scratch, { recursive: true });
+const env = { ...process.env, CLAUDE_PLUGIN_DATA: data, CLAUDE_PLUGIN_OPTION_ADVISOR_MODEL: 'fable', CLAUDE_PLUGIN_OPTION_MAX_WORDS: '100' };
+const base = { session_id: 'test-session-1', transcript_path: transcript, cwd: repo, scratchpad_dir: scratch };
+function hook(ev, extra) {
+  const r = spawnSync(process.execPath, [path.join(scripts, 'hook.mjs'), ev], { input: JSON.stringify({ ...base, ...extra }), env, encoding: 'utf8' });
+  if (r.status !== 0) console.log(r.stderr);
+  return { code: r.status, out: r.stdout ? JSON.parse(r.stdout) : null };
+}
+
+let r = hook('session-start', { hook_event_name: 'SessionStart', source: 'startup' });
+ok(r.out && r.out.hookSpecificOutput.additionalContext.includes('rogue-advisor:advisor'), 'start: injects the timing rules');
+
+r = hook('gate', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git status' } });
+ok(r.out === null, 'gate: lets a read-only command through');
+r = hook('gate', { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: '/x', content: 'y' }, agent_id: 'sub1' });
+ok(r.out === null, 'gate: does not apply inside a subagent');
+r = hook('gate', { hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: { file_path: '/x' } });
+ok(r.out && r.out.hookSpecificOutput.permissionDecision === 'deny', 'gate: denies the first write without a consultation');
+
+r = hook('pre-agent', { hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_use_id: 'toolu_adv1',
+  tool_input: { subagent_type: 'rogue-advisor:advisor', description: 'consultation', prompt: 'moment: plan. Do you think my Math.round approach is fine?' } });
+const upd = r.out && r.out.hookSpecificOutput.updatedInput;
+ok(upd && upd.model === 'fable', 'consultation: sets the configured model');
+ok(upd && !upd.prompt.includes('Do you think'), 'consultation: discards the executor question');
+ok(upd && /Moment: plan/.test(upd.prompt), 'consultation: takes the moment from the prompt');
+const pkt = upd && upd.prompt.match(/Condensed packet: (.+)/)[1];
+ok(pkt && fs.existsSync(pkt) && pkt.startsWith(scratch), 'consultation: writes the packet to the scratchpad');
+ok(upd && /under 80 words/.test(upd.prompt), 'consultation: asks for the word limit');
+
+// Fake subagent transcript with token usage.
+const subDir = transcript.replace(/\.jsonl$/, '') + '/subagents';
+fs.mkdirSync(subDir, { recursive: true });
+const subFile = path.join(subDir, 'agent-abc123.jsonl');
+fs.writeFileSync(subFile, [
+  { type: 'assistant', message: { id: 'q1', usage: { input_tokens: 9000, output_tokens: 120, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } },
+  { type: 'assistant', message: { id: 'q1', usage: { input_tokens: 9000, output_tokens: 120 } } },
+  { type: 'assistant', message: { id: 'q2', usage: { input_tokens: 11000, output_tokens: 80 } } },
+].map((x) => JSON.stringify(x)).join('\n'));
+hook('subagent-stop', { hook_event_name: 'SubagentStop', agent_id: 'abc123', agent_type: 'rogue-advisor:advisor', agent_transcript_path: subFile });
+hook('post-agent', { hook_event_name: 'PostToolUse', tool_name: 'Agent', tool_use_id: 'toolu_adv1',
+  tool_input: { subagent_type: 'rogue-advisor:advisor' },
+  tool_response: { status: 'completed', agentId: 'abc123', content: [{ type: 'text', text: 'VERDICT: ADJUST\nUse a tolerance in the test.' }], totalDurationMs: 4200, resolvedModel: 'claude-fable-5-2', totalTokens: 11080 } });
+
+r = hook('gate', { hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: { file_path: '/x' } });
+ok(r.out === null, 'gate: lets the write through after a consultation');
+hook('post-write', { hook_event_name: 'PostToolUse', tool_name: 'Edit', tool_input: { file_path: '/x' } });
+r = hook('stop', { hook_event_name: 'Stop', stop_hook_active: false });
+ok(r.out && r.out.decision === 'block', 'stop: asks for the final review after writes');
+r = hook('stop', { hook_event_name: 'Stop', stop_hook_active: true });
+ok(r.out === null, 'stop: does not insist a second time');
+
+r = hook('pre-agent', { hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_use_id: 'toolu_adv2', tool_input: { subagent_type: 'rogue-advisor:advisor', prompt: '' } });
+ok(/Moment: final/.test(r.out.hookSpecificOutput.updatedInput.prompt), 'consultation: without a moment, uses the one the stop asked for');
+hook('post-agent', { hook_event_name: 'PostToolUse', tool_name: 'Agent', tool_use_id: 'toolu_adv2', tool_input: { subagent_type: 'rogue-advisor:advisor' },
+  tool_response: { agentId: 'zzz', content: [{ type: 'text', text: 'VERDICT: CONTINUE' }], totalDurationMs: 3000, totalTokens: 5000 } });
+r = hook('stop', { hook_event_name: 'Stop', stop_hook_active: false });
+ok(r.out === null, 'stop: lets the session finish after the final consultation');
+
+r = hook('pre-agent', { hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_use_id: 'x', tool_input: { subagent_type: 'Explore', prompt: 'search' } });
+ok(r.out === null, 'other subagents are left alone');
+
+const log = fs.readFileSync(path.join(data, 'log', 'consultations.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+const res1 = log.find((l) => l.type === 'result' && l.verdict === 'ADJUST');
+ok(res1 && res1.run_usage && res1.run_usage.total === 9000 + 120 + 11000 + 80, 'log: sums the real advisor tokens without duplicates');
+ok(res1 && res1.changed_course_suggested === true, 'log: ADJUST counts as a suggested change of course');
+const c1 = log.find((l) => l.type === 'consultation');
+ok(c1 && c1.packet_tokens_est < c1.session_full_tokens_est, `log: packet (${c1.packet_tokens_est}) versus whole session (${c1.session_full_tokens_est}) estimated tokens`);
+
+console.log('Report');
+const rep = spawnSync(process.execPath, [path.join(scripts, 'report.mjs'), '--data', data], { encoding: 'utf8' });
+ok(rep.status === 0 && rep.stdout.includes('Condensed mode') && rep.stdout.includes('consultations: 2'), 'summarizes consultations by mode');
+const mark = spawnSync(process.execPath, [path.join(scripts, 'report.mjs'), '--data', data, 'mark', c1.id, 'yes'], { encoding: 'utf8' });
+ok(mark.status === 0, 'records by hand whether it changed course');
+const rep2 = spawnSync(process.execPath, [path.join(scripts, 'report.mjs'), '--data', data], { encoding: 'utf8' });
+ok(rep2.stdout.includes('"changed course": 1 of 1'), 'the report counts the mark');
+
+// Sample copies of the packets, to review by hand.
+const sample = path.join(here, 'sample-output');
+fs.rmSync(sample, { recursive: true, force: true });
+fs.mkdirSync(sample, { recursive: true });
+for (const [m, res] of [['plan', plan], ['stuck', stuck], ['pivot', change], ['final', fin]]) {
+  fs.writeFileSync(path.join(sample, `packet-${m}.md`), res.packet.split(repo).join('<repo>').split(tmp).join('<tmp>'));
+}
+fs.writeFileSync(path.join(sample, 'report.txt'), rep2.stdout.split(tmp).join('<tmp>'));
+
+console.log(`\n${pass} passed, ${fail} failed.`);
+fs.rmSync(tmp, { recursive: true, force: true });
+process.exit(fail ? 1 : 0);

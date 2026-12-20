@@ -1,0 +1,57 @@
+{
+  "name": "rogue-advisor",
+  "displayName": "Rogue Advisor",
+  "description": "A replacement for the Claude Code advisor: a read-only reviewer subagent on a stronger model, rules for when to consult it, hooks that enforce the consultation, and a context packet that a script condenses for each moment instead of passing the whole transcript.",
+  "version": "0.1.0",
+  "author": {
+    "name": "José R. Pérez Sandó",
+    "email": "contact@therogueroadmap.com"
+  },
+  "homepage": "https://github.com/therogueroadmap/rogue-advisor",
+  "repository": "https://github.com/therogueroadmap/rogue-advisor",
+  "license": "MIT",
+  "keywords": ["advisor", "review", "hooks", "subagent", "context", "claude-code"],
+  "userConfig": {
+    "advisor_model": {
+      "type": "string",
+      "title": "Advisor model",
+      "description": "Model alias for the advisor. It must be stronger than the main model: if you work with Opus, pick fable.",
+      "options": ["opus", "fable", "sonnet"],
+      "default": "opus"
+    },
+    "packet_mode": {
+      "type": "string",
+      "title": "Packet mode",
+      "description": "condensed builds the packet for the moment of the consultation. full passes the whole session untrimmed, for comparison.",
+      "options": ["condensed", "full"],
+      "default": "condensed"
+    },
+    "enforce": {
+      "type": "boolean",
+      "title": "Enforce the consultation",
+      "description": "When on, the first write without a consultation is blocked and stopping after writes asks for a final review.",
+      "default": true
+    },
+    "gate_scope": {
+      "type": "string",
+      "title": "Write gate scope",
+      "description": "session blocks only the first write of the session. prompt blocks it again after each new message from you.",
+      "options": ["session", "prompt"],
+      "default": "session"
+    },
+    "inject_rules": {
+      "type": "boolean",
+      "title": "Inject the timing rules",
+      "description": "Adds the rules for when to consult the advisor at the start of each session. Turn it off if you pasted them into CLAUDE.md.",
+      "default": true
+    },
+    "max_words": {
+      "type": "number",
+      "title": "Maximum words of advice",
+      "description": "Soft word limit asked of the advisor.",
+      "default": 100,
+      "min": 40,
+      "max": 400
+    }
+  }
+}
