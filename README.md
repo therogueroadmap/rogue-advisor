@@ -38,7 +38,7 @@ Some entries that Claude Code writes as the user are not requests. `/advisor`, o
 
 From the second consultation on, every packet also carries the advisor's last 5 answers in this session, as the original advisor would see them: in the walkthrough, where each one arrived, or in a section of their own for `final`. The plugin keeps them in the session state, so a packet built by hand with `condense.mjs` does not have them.
 
-What a background subagent reports back is in every packet, once, labelled with what the subagent was launched for, and never as a user request. `plan` and full mode show it in the walkthrough, where it arrived. `final` has a section for these reports, and so do `stuck` and `pivot` for the ones that came before the problem. The last 5 keep up to 4,000 characters and the older ones 1,000; the rest goes to the full material. In 1,164 real sessions with such reports, 80% of the reports fit whole, and the `final` packet grew by about 2,300 estimated tokens at the median.
+What a background subagent reports back is in every packet, once, labelled with what the subagent was launched for, and never as a user request. `plan` and full mode show it in the walkthrough, where it arrived. `final` has a section for these reports, and so do `stuck` and `pivot` for the ones that came before the problem. The last 5 keep up to 4,000 characters and the older ones 1,000, as does every report in the earlier part of a long session in `plan`; the rest goes to the full material. In 1,164 real sessions with such reports, 80% of the reports fit whole, and the `final` packet grew by about 2,300 estimated tokens at the median.
 
 `test/sample-output/` has packets generated from a sample session, with `node test/run-tests.mjs --write-samples`.
 
