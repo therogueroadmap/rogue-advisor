@@ -88,7 +88,8 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs",
               "post-agent"
             ],
-            "timeout": 20
+            "timeout": 330,
+            "statusMessage": "Waiting for the advisor"
           }
         ]
       },

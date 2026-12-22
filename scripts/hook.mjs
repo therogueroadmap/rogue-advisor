@@ -16,6 +16,9 @@ const PENDING_MAX_MS = 10 * 60 * 1000;
 const MAX_FAILED = 2;
 // How long the advisor's first Read waits for the response that launched it.
 const RESPONSE_WAIT_MS = 2000;
+// How long the executor waits for an answer. After that the consultation goes on
+// in the background. The hook timeout in hooks.json must be longer.
+const ANSWER_WAIT_MS = Number(process.env.ADVISOR_WAIT_MS ?? 5 * 60 * 1000);
 // How many of its earlier answers the advisor sees.
 const MAX_ADVICE = 5;
 
@@ -52,7 +55,7 @@ try {
     case 'post-write': withStateLock(sid, onPostWrite); break;
     case 'pre-agent': onPreAgent(); break;
     case 'pre-read': await onPreRead(); break;
-    case 'post-agent': withStateLock(sid, onPostAgent); break;
+    case 'post-agent': withStateLock(sid, onPostAgent); await waitForAnswer(); break;
     case 'subagent-stop': await onSubagentStop(); break;
     case 'stop': withStateLock(sid, onStop); break;
     default: break;
@@ -457,6 +460,34 @@ function onPostAgent() {
   markConsulted(st);
   st.wroteSinceConsult = false;
   saveState(sid, st);
+}
+
+// Claude Code launches the advisor in the background. The session cannot go on
+// until this hook ends, so waiting here gives the executor the answer in the same
+// turn, as the original advisor does.
+async function waitForAnswer() {
+  if (!isAdvisorType((input.tool_input || {}).subagent_type)) return;
+  if ((input.tool_response || {}).status !== 'async_launched') return;
+  const id = input.tool_use_id;
+  const deadline = Date.now() + ANSWER_WAIT_MS;
+  for (;;) {
+    // Under the lock: a read during a write would look like an empty state.
+    const st = withStateLock(sid, () => loadState(sid));
+    if (!(st.pending || {})[id]) {
+      const given = st.advice.find((a) => a.toolUseId === id);
+      emit({
+        hookSpecificOutput: {
+          hookEventName: 'PostToolUse',
+          additionalContext: given
+            ? `The advisor has finished. Its guidance (the same text may arrive again as a hand-back, with nothing new in it):\n\n${given.text}`
+            : 'The advisor finished without an answer, so this consultation does not count as a review.',
+        },
+      });
+      return;
+    }
+    if (Date.now() >= deadline) return;
+    await new Promise((r) => setTimeout(r, 200));
+  }
 }
 
 function onStop() {

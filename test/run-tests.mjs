@@ -169,7 +169,7 @@ ok(rep2.stdout.includes('"changed course": 1 of 1'), 'the report counts the mark
 
 console.log('Background consultation');
 const bgData = path.join(tmp, 'bg-data');
-const bgEnv = { ...env, CLAUDE_PLUGIN_DATA: bgData };
+const bgEnv = { ...env, CLAUDE_PLUGIN_DATA: bgData, ADVISOR_WAIT_MS: '0' };
 const bgBase = { ...base, session_id: 'bg-session' };
 function bg(ev, extra) {
   const x = spawnSync(process.execPath, [path.join(scripts, 'hook.mjs'), ev], { input: JSON.stringify({ ...bgBase, ...extra }), env: bgEnv, encoding: 'utf8' });
@@ -253,6 +253,30 @@ for (let i = 0; i < 25; i++) {
   if (st.consults === 1 && Object.keys(st.pending).length === 0) clean++;
 }
 ok(clean === 25, `state: simultaneous hooks do not overwrite each other (${clean} of 25)`);
+
+console.log('Waiting for the answer');
+// Launches the advisor with a real wait, and answers after `delay` ms.
+async function waitFor(name, wait, delay, content) {
+  bgBase.session_id = name;
+  bg('pre-agent', { tool_name: 'Agent', tool_use_id: name, tool_input: advisorInput });
+  const t = Date.now();
+  let out = '';
+  const c = spawn(process.execPath, [path.join(scripts, 'hook.mjs'), 'post-agent'], { env: { ...bgEnv, ADVISOR_WAIT_MS: String(wait) }, stdio: ['pipe', 'pipe', 'inherit'] });
+  c.stdout.on('data', (d) => { out += d; });
+  c.stdin.end(JSON.stringify({ ...bgBase, tool_name: 'Agent', tool_use_id: name, tool_input: advisorInput, tool_response: { isAsync: true, status: 'async_launched', agentId: `agent${name}` } }));
+  const closed = new Promise((r) => c.on('close', () => r(Date.now() - t)));
+  if (content) { await new Promise((r) => setTimeout(r, delay)); finish(`agent${name}`, content); }
+  return { ms: await closed, said: out ? JSON.parse(out).hookSpecificOutput.additionalContext : null };
+}
+let w = await waitFor('wait-ok', 10000, 700, handback('VERDICT: ADJUST\nCheck the divisor.'));
+ok(w.ms >= 700 && w.ms < 9000 && w.said.includes('Check the divisor.'), 'launch: holds the session until the answer arrives, and hands it over');
+ok(bg('gate', edit) === null, 'gate: is open when the wait ends');
+w = await waitFor('wait-empty', 10000, 300, []);
+ok(w.said.includes('without an answer') && denied(bg('gate', edit)), 'launch: says when the advisor returned nothing');
+w = await waitFor('wait-long', 500);
+ok(w.ms >= 500 && w.said === null && denied(bg('gate', edit)), 'launch: past the limit, the consultation goes on in the background');
+const postAgent = JSON.parse(fs.readFileSync(path.join(here, '..', 'hooks', 'hooks.json'), 'utf8')).hooks.PostToolUse.find((h) => h.matcher === 'Agent|Task').hooks[0];
+ok(postAgent.timeout > 300, 'the hook timeout is longer than the wait');
 
 console.log('Response still missing from the transcript');
 const lateLog = () => fs.readFileSync(path.join(bgData, 'log', 'consultations.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.type === 'consultation' && l.session === bgBase.session_id);

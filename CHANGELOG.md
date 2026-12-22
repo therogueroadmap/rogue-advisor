@@ -9,6 +9,9 @@
 - Packets that missed the executor's last words, because Claude Code had not written them to the transcript yet. The packet now ends right before the call to the advisor, and if that response was missing it is rebuilt when the advisor opens it.
 - The advisor did not see its own earlier guidance. Packets now carry its last 5 answers in the session, apart from the user's requests.
 
+### Changed
+- The session now waits for the advisor's answer, for up to 5 minutes, and the executor goes on with it in the same turn. `ADVISOR_WAIT_MS` changes the limit, and `0` turns the wait off.
+
 ### Added
 - `packet_complete` in the consultation log.
 - Rules on how to treat the guidance: give it weight, adapt when evidence contradicts it, and consult again instead of switching silently.
