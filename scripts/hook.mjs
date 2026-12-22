@@ -31,6 +31,10 @@ This project's rule for when to consult the advisor (adapted from Anthropic's gu
 - When considering a change of approach.
 - On tasks longer than a few steps, at least one consultation before committing to an approach and one before declaring done. On short reactive tasks, where the next action is dictated by the output just read, more consultations are not needed.
 
+How to treat the guidance:
+- It carries serious weight. When a step fails in practice, or primary-source evidence contradicts a specific claim (the file says X, the documentation states Y), adapt. A passing self-test is not evidence that the guidance is wrong: it shows that the test does not check what the guidance is checking.
+- When data already retrieved points one way and the advisor points another, do not switch silently. State the conflict in the visible text of the response ("I found X, the advisor suggests Y, which constraint breaks the tie?") and consult once more with "moment: pivot" in that same response. The advisor reads that text in its packet; text inside the call is discarded.
+
 How to consult: the Agent tool with subagent_type "${AGENT}" and a prompt that contains only the moment, one of "moment: plan", "moment: stuck", "moment: pivot" or "moment: final". A hook builds the context and replaces the rest of the prompt, so no questions are added. The answer starts with VERDICT: CONTINUE, ADJUST or CHANGE, followed by short guidance.
 
 A hook blocks the first write (Edit, Write or a state-changing command) until there has been a consultation, and stopping a task that made writes asks for a final consultation.`;

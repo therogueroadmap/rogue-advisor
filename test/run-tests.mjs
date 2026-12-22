@@ -99,6 +99,8 @@ function hook(ev, extra) {
 
 let r = hook('session-start', { hook_event_name: 'SessionStart', source: 'startup' });
 ok(r.out && r.out.hookSpecificOutput.additionalContext.includes('rogue-advisor:advisor'), 'start: injects the timing rules');
+const pasted = fs.readFileSync(path.join(here, '..', 'CLAUDE.advisor.md'), 'utf8');
+ok([r.out.hookSpecificOutput.additionalContext, pasted].every((t) => /serious weight/.test(t) && /do not switch silently/.test(t) && /visible text/.test(t)), 'start: both versions of the rules say how to treat the guidance');
 
 r = hook('gate', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git status' } });
 ok(r.out === null, 'gate: lets a read-only command through');

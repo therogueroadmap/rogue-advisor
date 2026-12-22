@@ -11,6 +11,7 @@
 
 ### Added
 - `packet_complete` in the consultation log.
+- Rules on how to treat the guidance: give it weight, adapt when evidence contradicts it, and consult again instead of switching silently.
 
 ## [0.1.0] - 2026-12-20
 
