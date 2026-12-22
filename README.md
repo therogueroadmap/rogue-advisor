@@ -36,7 +36,7 @@ Every packet carries the user's messages and the errors in full (up to 6,000 to 
 
 From the second consultation on, every packet also carries the advisor's last 5 answers in this session, as the original advisor would see them: in the walkthrough, where each one arrived, or in a section of their own for `final`. The plugin keeps them in the session state, so a packet built by hand with `condense.mjs` does not have them.
 
-`test/sample-output/` has packets generated from a sample session.
+`test/sample-output/` has packets generated from a sample session, with `node test/run-tests.mjs --write-samples`.
 
 ## Requirements
 
@@ -127,7 +127,7 @@ Checked against the official Claude Code documentation (hooks, plugins, subagent
 - `Stop` blocks finishing with `decision: "block"`, and `SubagentStop` provides `agent_transcript_path`.
 - Plugin options reach the hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`.
 
-Tested: `test/run-tests.mjs` (120 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, earlier guidance and the report. `claude plugin validate` passes. The suite does not start on Windows as it is, because it imports the scripts by plain path. With those imports adapted, 119 pass there and one fails: it expects `/` in a path that Windows writes with `\`.
+Tested: `test/run-tests.mjs` (120 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, earlier guidance and the report. `claude plugin validate` passes. The whole suite passes on Windows with Node.js 24. It leaves the repository untouched; add `--write-samples` to regenerate `test/sample-output/`.
 
 Run in real sessions, on Windows (the last one with Claude Code 2.1.354): the first-write gate, the prompt rewrite, plan and final consultations, the wait for their answers within the turn, packets rebuilt when the advisor opens them, the plan guidance in the final packet, and the log.
 

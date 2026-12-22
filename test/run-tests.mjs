@@ -1,16 +1,18 @@
 // rogue-advisor tests: condenser, command classification and the hooks end to end.
 //   node test/run-tests.mjs
+//   node test/run-tests.mjs --write-samples   (also regenerates test/sample-output/)
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { makeFixture } from './make-fixture.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const scripts = path.join(here, '..', 'scripts');
-const { parseTranscript, buildPacket, withAdvice } = await import(path.join(scripts, 'condense.mjs'));
-const { isStateChangingCommand, parseMoment } = await import(path.join(scripts, 'lib.mjs'));
+const load = (name) => import(pathToFileURL(path.join(scripts, name)).href);
+const { parseTranscript, buildPacket, withAdvice } = await load('condense.mjs');
+const { isStateChangingCommand, parseMoment } = await load('lib.mjs');
 
 let pass = 0, fail = 0;
 function ok(cond, name) {
@@ -53,7 +55,7 @@ ok(fin.packet.includes('Done: finalPrice takes a rate'), 'includes the executor 
 ok(fin.packet.includes('git diff HEAD') && fin.packet.includes('+  return Math.round'), 'includes the diff');
 ok(fin.packet.includes('New: src/price.test.ts'), 'includes the new untracked file');
 ok(fin.packet.includes('Tests and checks') && fin.packet.includes('Tests: 301 passed'), 'includes the test output with its end');
-ok(fin.packet.includes('src/price.ts (2 times)'), 'lists the touched files');
+ok(/src[\\/]price\.ts \(2 times\)/.test(fin.packet), 'lists the touched files');
 
 console.log('Full mode');
 const full = buildPacket({ events, moment: 'plan', mode: 'full', cwd: repo });
@@ -380,14 +382,21 @@ const hooksJson = JSON.parse(fs.readFileSync(path.join(here, '..', 'hooks', 'hoo
 const readHook = hooksJson.hooks.PreToolUse.find((h) => h.matcher === 'Read');
 ok(readHook && readHook.hooks[0].args[1] === 'pre-read' && readHook.hooks[0].if === 'Read(//**/consultation-*-packet.md)' && /consultation-.+-packet\.md$/.test(latePkt), 'the Read hook runs only for packets');
 
-// Sample copies of the packets, to review by hand.
-const sample = path.join(here, 'sample-output');
-fs.rmSync(sample, { recursive: true, force: true });
-fs.mkdirSync(sample, { recursive: true });
-for (const [m, res] of [['plan', plan], ['stuck', stuck], ['pivot', change], ['final', fin]]) {
-  fs.writeFileSync(path.join(sample, `packet-${m}.md`), res.packet.split(repo).join('<repo>').split(tmp).join('<tmp>'));
+// Sample copies of the packets, to review by hand. Only on request, so a test run
+// leaves the repository as it was.
+if (process.argv.includes('--write-samples')) {
+  const sample = path.join(here, 'sample-output');
+  // Paths also show up escaped, inside the JSON of a call.
+  const neutral = (text) => [[repo, '<repo>'], [tmp, '<tmp>']].reduce((t, [dir, name]) => t
+    .split(JSON.stringify(dir).slice(1, -1)).join(name).split(dir).join(name), text)
+    .replace(/<(repo|tmp)>[^\s"`)]*/g, (p) => p.replace(/\\+/g, '/'));
+  fs.rmSync(sample, { recursive: true, force: true });
+  fs.mkdirSync(sample, { recursive: true });
+  for (const [m, res] of [['plan', plan], ['stuck', stuck], ['pivot', change], ['final', fin]]) {
+    fs.writeFileSync(path.join(sample, `packet-${m}.md`), neutral(res.packet));
+  }
+  fs.writeFileSync(path.join(sample, 'report.txt'), neutral(rep2.stdout));
 }
-fs.writeFileSync(path.join(sample, 'report.txt'), rep2.stdout.split(tmp).join('<tmp>'));
 
 console.log(`\n${pass} passed, ${fail} failed.`);
 fs.rmSync(tmp, { recursive: true, force: true });

@@ -8,6 +8,7 @@
 - Hooks that run at the same time no longer overwrite each other's session state.
 - Packets that missed the executor's last words, because Claude Code had not written them to the transcript yet. The packet now ends right before the call to the advisor, and if that response was missing it is rebuilt when the advisor opens it.
 - The advisor did not see its own earlier guidance. Packets now carry its last 5 answers in the session, apart from the user's requests.
+- The test suite did not start on Windows, and every run rewrote `test/sample-output/`. The samples are now regenerated only with `--write-samples`.
 - Errors of calls made in parallel were listed under the last of those calls. Each one now goes under the call that failed.
 
 ### Changed
