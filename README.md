@@ -25,7 +25,9 @@ When the executor names no moment, the plugin uses the one a hook asked for (pla
 
 ## What the packet holds for each moment
 
-Every packet carries the user's messages and the errors in full (up to 6,000 to 8,000 characters). Long outputs are cut to their start and end with a marker `[… trimmed R7 …]`, and the complete text goes to the full-material file under `=== R7 ===`.
+Every packet carries the user's messages in full, also those sent in the middle of a turn, and the errors (up to 6,000 to 8,000 characters). Long outputs are cut to their start and end with a marker `[… trimmed R7 …]`, and the complete text goes to the full-material file under `=== R7 ===`.
+
+Some entries that Claude Code writes as the user are not requests. `/advisor`, other local commands with no arguments and their output are left out. Task notifications go to the walkthrough as background tasks. Calls that the write gate blocked are shown as blocked, not as errors, tests or changes.
 
 | Moment | Content |
 |---|---|
@@ -127,7 +129,7 @@ Checked against the official Claude Code documentation (hooks, plugins, subagent
 - `Stop` blocks finishing with `decision: "block"`, and `SubagentStop` provides `agent_transcript_path`.
 - Plugin options reach the hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`.
 
-Tested: `test/run-tests.mjs` (120 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, earlier guidance and the report. `claude plugin validate` passes. The whole suite passes on Windows with Node.js 24. It leaves the repository untouched; add `--write-samples` to regenerate `test/sample-output/`.
+Tested: `test/run-tests.mjs` (131 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, earlier guidance and the report. `claude plugin validate` passes. The whole suite passes on Windows with Node.js 24. It leaves the repository untouched; add `--write-samples` to regenerate `test/sample-output/`.
 
 Run in real sessions, on Windows (the last one with Claude Code 2.1.354): the first-write gate, the prompt rewrite, plan and final consultations, the wait for their answers within the turn, packets rebuilt when the advisor opens them, the plan guidance in the final packet, and the log.
 

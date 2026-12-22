@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { GATE_MISSING, GATE_RUNNING } from './lib.mjs';
 
 // ---------------------------------------------------------------------------
 // 1. Reading the transcript
@@ -36,6 +37,28 @@ function textOf(content) {
   return '';
 }
 
+// A result that is a refusal of the plugin's own write gate, not a failure of the tool.
+function isGateRefusal(text) {
+  const why = text.match(/^PreToolUse:\S+ hook error: ([\s\S]*)/);
+  return !!why && [GATE_MISSING, GATE_RUNNING].some((m) => why[1].startsWith(m));
+}
+
+// Claude Code reports the end of background work in the user's turn.
+function isNotification(text, origin) {
+  return text.startsWith('<task-notification>') && !(origin && origin.kind === 'human');
+}
+
+// Local commands that carry no request: /advisor, any other with no arguments
+// (/clear, /model) and what they print. "/goal <condition>" is a request, and so
+// are skills, which Claude Code writes with <command-message> first.
+function isLocalCommand(text) {
+  if (/^<local-command-std(out|err)>/.test(text)) return true;
+  if (!/^<command-(name|message)>/.test(text)) return false;
+  const name = (text.match(/<command-name>(.*?)<\/command-name>/) || [])[1];
+  const args = ((text.match(/<command-args>([\s\S]*)<\/command-args>/) || [])[1] || '').trim();
+  return name === '/advisor' || (text.startsWith('<command-name>') && !args);
+}
+
 export function parseTranscript(file) {
   let raw;
   try { raw = fs.readFileSync(file, 'utf8'); } catch { return { events: [], bytes: 0 }; }
@@ -44,6 +67,12 @@ export function parseTranscript(file) {
   const seenText = new Set();
   const toolById = new Map();
   let n = 0;
+  const addUserText = (raw, origin, ts) => {
+    const text = raw.replace(REMINDER_RE, '').trim();
+    if (!text || isLocalCommand(text)) return;
+    if (isNotification(text, origin)) events.push({ kind: 'notice', ts, text });
+    else events.push({ kind: 'user', ts, text, n: ++n });
+  };
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
     let o;
@@ -53,6 +82,13 @@ export function parseTranscript(file) {
 
     if (o.type === 'system' && (o.subtype === 'compact_boundary' || /compact/i.test(o.content || ''))) {
       events.push({ kind: 'compact', ts, text: 'The session was compacted at this point.' });
+      continue;
+    }
+    // What arrives in the middle of a turn is only here, never as a user message.
+    const q = o.type === 'attachment' && o.attachment;
+    if (q && q.type === 'queued_command') {
+      const kind = q.origin && q.origin.kind;
+      if (kind === 'human' || kind === 'task-notification') addUserText(textOf(q.prompt), q.origin, ts);
       continue;
     }
     if (o.type !== 'user' && o.type !== 'assistant') continue;
@@ -68,17 +104,15 @@ export function parseTranscript(file) {
         for (const b of content) {
           if (b && b.type === 'tool_result') {
             const tool = toolById.get(b.tool_use_id) || null;
-            events.push({
-              kind: 'result', ts, id: b.tool_use_id, isError: !!b.is_error,
-              text: textOf(b.content), tool,
-            });
+            const text = textOf(b.content);
+            const blocked = !!b.is_error && isGateRefusal(text);
+            if (blocked && tool) tool.blocked = true;
+            events.push({ kind: 'result', ts, id: b.tool_use_id, isError: !!b.is_error && !blocked, blocked, text, tool });
           }
         }
       }
       if (o.isMeta) continue;
-      const t = textOf(Array.isArray(content) ? content.filter((b) => b && b.type !== 'tool_result') : content)
-        .replace(REMINDER_RE, '').trim();
-      if (t) events.push({ kind: 'user', ts, text: t, n: ++n });
+      addUserText(textOf(Array.isArray(content) ? content.filter((b) => b && b.type !== 'tool_result') : content), o.origin, ts);
       continue;
     }
 
@@ -131,6 +165,7 @@ class Cutter {
 const TEST_RE = /\b(test|tests|pytest|jest|vitest|mocha|junit|mvn\s+(-\S+\s+)*(test|verify|install)|gradlew?\s+(\S+\s+)*(test|check|build)|go\s+test|cargo\s+test|dotnet\s+test|flutter\s+test|npm\s+(run\s+)?(test|ci)|yarn\s+test|pnpm\s+test|ng\s+test|tsc\b|eslint|lint)\b/i;
 
 const EDIT_TOOLS = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
+const isEdit = (e) => e.kind === 'tool' && !e.blocked && EDIT_TOOLS.includes(e.name);
 
 function shortArg(ev) {
   const i = ev.input || {};
@@ -162,12 +197,13 @@ function renderEvent(ev, cutter, L) {
     case 'user': return `\n### User (message ${ev.n})\n${ev.text}\n`;
     case 'summary': return `\n### Compaction summary (written by Claude Code)\n${cutter.cut(ev.text, 4000)}\n`;
     case 'advice': return `\n[Advisor · moment: ${ev.moment || 'unknown'}] ${ev.text}\n`;
+    case 'notice': return `\n[Background task] ${cutter.cut(ev.text, L.result)}\n`;
     case 'compact': return `\n— ${ev.text} —\n`;
     case 'assistant': return `\n[Executor] ${cutter.cut(ev.text, L.assistant)}\n`;
     case 'thinking': return `\n[Executor reasoning] ${cutter.cut(ev.text, L.thinking)}\n`;
     case 'tool': return `\n[Call ${ev.name} ${ev.id ? ev.id.slice(-6) : ''}] ${renderInput(ev, cutter, L.input)}\n`;
     case 'result': {
-      const tag = ev.isError ? 'ERROR' : 'ok';
+      const tag = ev.isError ? 'ERROR' : (ev.blocked ? 'blocked by the advisor gate' : 'ok');
       const limit = ev.isError ? L.error : L.result;
       const body = ev.text ? cutter.cut(ev.text, limit, ev.isError ? 0.5 : 0.6) : '(no output)';
       return `[Result ${ev.id ? ev.id.slice(-6) : ''} · ${tag} · ${ev.text.length} chars]\n${body}\n`;
@@ -177,7 +213,11 @@ function renderEvent(ev, cutter, L) {
 }
 
 function oneLiner(ev) {
-  if (ev.kind === 'tool') return `- ${ev.name}: ${shortArg(ev)}`;
+  if (ev.kind === 'tool') return `- ${ev.name}: ${shortArg(ev)}${ev.blocked ? ' (blocked until the advisor was consulted)' : ''}`;
+  if (ev.kind === 'notice') {
+    const summary = (ev.text.match(/<summary>([\s\S]*?)<\/summary>/) || [])[1] || ev.text;
+    return `- Background task: ${summary.replace(/\s+/g, ' ').trim().slice(0, 160)}`;
+  }
   if (ev.kind === 'result' && ev.isError) return `  ↳ ERROR: ${ev.text.replace(/\s+/g, ' ').slice(0, 160)}`;
   if (ev.kind === 'advice') return `- Advisor answered (moment: ${ev.moment || 'unknown'}): ${ev.text.replace(/\s+/g, ' ')}`;
   return null;
@@ -316,7 +356,8 @@ export function eventsBefore(events, toolUseId) {
 // Adds the advisor's earlier answers where they reached the session. When the
 // executor waited for one, it takes the place of the result of its call.
 export function withAdvice(events, advice = []) {
-  const out = [...events];
+  // A notification can repeat an answer that is about to be added.
+  const out = events.filter((e) => e.kind !== 'notice' || !advice.some((a) => e.text.includes(a.text)));
   for (const { toolUseId, moment, text, at } of advice) {
     const ev = { kind: 'advice', ts: at, moment, text };
     const own = out.findIndex((e) => e.kind === 'result' && e.id === toolUseId && e.text.includes(text));
@@ -381,7 +422,7 @@ export function buildPacket({ events, moment = 'plan', mode = 'condensed', cwd =
     if (lastTexts.length) parts.push('## What the executor said last\n' + lastTexts.map((e) => renderEvent(e, cutter, LIMITS.detail)).join(''));
 
     const touched = new Map();
-    for (const e of events) if (e.kind === 'tool' && EDIT_TOOLS.includes(e.name)) {
+    for (const e of events) if (isEdit(e)) {
       const f = e.input.file_path || e.input.notebook_path || '(no path)';
       touched.set(f, (touched.get(f) || 0) + 1);
     }
@@ -390,13 +431,13 @@ export function buildPacket({ events, moment = 'plan', mode = 'condensed', cwd =
     const g = gitSection(repo, cutter);
     if (g) parts.push('## Repository changes\n' + g + '\n');
     else {
-      const edits = events.filter((e) => e.kind === 'tool' && EDIT_TOOLS.includes(e.name));
+      const edits = events.filter((e) => isEdit(e));
       parts.push('## Changes (not a git repository; the edits are shown)\n' + edits.map((e) => renderEvent(e, cutter, LIMITS.detail)).join(''));
     }
 
     const tests = [];
     for (const e of events) {
-      if (e.kind === 'result' && e.tool && ['Bash', 'PowerShell'].includes(e.tool.name) && TEST_RE.test(e.tool.input.command || '')) tests.push(e);
+      if (e.kind === 'result' && !e.blocked && e.tool && ['Bash', 'PowerShell'].includes(e.tool.name) && TEST_RE.test(e.tool.input.command || '')) tests.push(e);
     }
     if (tests.length) {
       parts.push('## Tests and checks (last 3)\n' + tests.slice(-3).map((e) =>

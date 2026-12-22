@@ -12,7 +12,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const scripts = path.join(here, '..', 'scripts');
 const load = (name) => import(pathToFileURL(path.join(scripts, name)).href);
 const { parseTranscript, buildPacket, withAdvice } = await load('condense.mjs');
-const { isStateChangingCommand, parseMoment } = await load('lib.mjs');
+const { isStateChangingCommand, parseMoment, GATE_MISSING, GATE_RUNNING } = await load('lib.mjs');
 
 let pass = 0, fail = 0;
 function ok(cond, name) {
@@ -83,6 +83,60 @@ const [pa, pb, pc] = [call('pa', 'Bash', 'node --test'), call('pb', 'Read', 'cal
 const together = [pa, pb, pc, { kind: 'result', id: 'pb', isError: false, text: 'fine', tool: pb }, failed(pc, 'LINT BROKE'), failed(pa, 'TEST BROKE')];
 const lines = buildPacket({ events: together, moment: 'final' }).packet.split('## Full walkthrough')[1].trim().split('\n').slice(1);
 ok(lines.join('|') === '- Bash: node --test|  ↳ ERROR: TEST BROKE|- Read: calc.mjs|- Bash: lint|  ↳ ERROR: LINT BROKE', 'each error goes under the call that failed');
+
+console.log('What counts as a user request');
+const written = (name, entries) => {
+  const file = path.join(tmp, name + '.jsonl');
+  fs.writeFileSync(file, entries.map((e) => JSON.stringify(e)).join('\n') + '\n');
+  return parseTranscript(file).events;
+};
+const said = (content, extra = {}) => ({ type: 'user', message: { role: 'user', content }, ...extra });
+const command = (name, args = '') => `<command-name>${name}</command-name>\n<command-message>${name.slice(1)}</command-message>\n<command-args>${args}</command-args>`;
+const skill = (name, args = '') => `<command-message>${name.slice(1)}</command-message>\n<command-name>${name}</command-name>\n<command-args>${args}</command-args>`;
+const queued = (prompt, kind) => ({ type: 'attachment', attachment: { type: 'queued_command', prompt, commandMode: 'prompt', origin: { kind } } });
+const finished = (what) => `<task-notification>\n<task-id>t1</task-id>\n<summary>${what}</summary>\n</task-notification>`;
+const mixed = written('requests', [
+  said(command('/clear')),
+  said(command('/advisor')),
+  said('<local-command-stdout>Advisor set to Opus</local-command-stdout>'),
+  said(command('/advisor', 'off')),
+  said(command('/goal', 'REAL 1')),
+  said(skill('/some-plugin:skill', 'REAL 2')),
+  said(skill('/ship')),
+  said('REAL 3', { promptSource: 'sdk' }),
+  said(finished('Agent finished'), { origin: { kind: 'task-notification' } }),
+  queued(finished('Build finished'), 'task-notification'),
+  queued('REAL 4', 'human'),
+  queued([{ type: 'text', text: 'REAL 5' }], 'human'),
+  said('<scheduled-task name="x">REAL 6</scheduled-task>', { origin: { kind: 'task-notification' } }),
+  said(finished('REAL 7'), { origin: { kind: 'human' } }),
+]);
+const requests = mixed.filter((e) => e.kind === 'user').map((e) => e.text);
+ok(requests.length === 8 && [1, 2, 3, 4, 5, 6, 7].every((i) => requests.some((t) => t.includes('REAL ' + i))) && requests.some((t) => t.includes('/ship')), 'keeps every real request, also those sent in the middle of a turn');
+ok(!requests.some((t) => /\/advisor|\/clear|Advisor set|Agent finished|Build finished/.test(t)), 'leaves out the advisor command, bare local commands and task notifications');
+for (const moment of ['plan', 'stuck', 'pivot', 'final']) {
+  const { packet } = buildPacket({ events: mixed, moment });
+  ok(/Agent finished[\s\S]*Build finished/.test(packet) && !packet.split('## User requests')[1].split('\n## ')[0].includes('Agent finished'), `${moment}: task notifications stay in the walkthrough`);
+}
+const echoed = written('echo', [said('do it'), said(finished('ECHOED ADVICE'), { origin: { kind: 'task-notification' } })]);
+ok(withAdvice(echoed, [{ toolUseId: 'a', moment: 'plan', text: 'ECHOED ADVICE', at: '2026-12-19T15:00:00Z' }]).filter((e) => e.text.includes('ECHOED ADVICE')).length === 1, 'a notification that repeats the guidance is dropped');
+
+console.log('Writes blocked by the gate');
+const blockedBy = (id, name, input, why) => [
+  { type: 'assistant', message: { id: 'm' + id, content: [{ type: 'tool_use', id, name, input }] } },
+  said([{ type: 'tool_result', tool_use_id: id, is_error: true, content: why }]),
+];
+const gated = written('gated', [
+  said('fix it'),
+  ...blockedBy('b1', 'Bash', { command: 'node --test' }, `PreToolUse:Bash hook error: ${GATE_MISSING} More.`),
+  ...blockedBy('b2', 'Edit', { file_path: '/repo/blocked.mjs' }, `PreToolUse:Edit hook error: ${GATE_RUNNING} More.`),
+  ...blockedBy('b3', 'Bash', { command: 'node --test' }, `REAL FAILURE that quotes: ${GATE_MISSING}`),
+]);
+ok(gated.filter((e) => e.kind === 'result' && e.isError).length === 1, 'are not errors of the tool, and a real failure still is');
+const gatedFinal = buildPacket({ events: gated, moment: 'final' }).packet;
+ok(gatedFinal.split('## Tests and checks')[1].split('\n## ')[0].split('[Command]').length === 2 && !gatedFinal.includes('Files touched'), 'final: are neither a test run nor a touched file');
+ok(!gatedFinal.split('## Changes')[1].split('\n## ')[0].includes('blocked.mjs') && gatedFinal.includes('blocked until the advisor'), 'final: are not shown as changes, only as blocked calls');
+ok(buildPacket({ events: gated, moment: 'plan' }).packet.includes('· blocked by the advisor gate ·'), 'plan: have their own label');
 
 console.log('Command classification');
 const ro = ['ls -la', 'git status', 'git -C repo diff HEAD', 'cat a.txt | grep x', 'find . -name "*.ts"', 'node --version', 'rg foo src', 'git log --oneline -5', 'echo hola 2>&1', 'grep -r x . > /dev/null', 'Get-ChildItem'];

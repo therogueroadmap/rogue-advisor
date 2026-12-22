@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   readStdinJson, options, loadState, saveState, freshState, appendLog, emit, dataDir,
-  isAdvisorType, toolChangesState, parseMoment, withStateLock,
+  isAdvisorType, toolChangesState, parseMoment, withStateLock, GATE_MISSING, GATE_RUNNING,
 } from './lib.mjs';
 import { parseTranscript, buildPacket, eventsBefore, withAdvice, gitSnapshot, estimateTokens, fullRenderChars } from './condense.mjs';
 
@@ -107,7 +107,7 @@ function onGate() {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
         permissionDecisionReason:
-          'The advisor is still working and its verdict has not arrived yet. Wait for it, then repeat this write. There is no need to consult again.',
+          GATE_RUNNING + ' Wait for it, then repeat this write. There is no need to consult again.',
       },
     });
     return;
@@ -126,7 +126,7 @@ function onGate() {
       hookEventName: 'PreToolUse',
       permissionDecision: 'deny',
       permissionDecisionReason:
-        `This is the first write and the advisor has not been consulted yet. The project rule asks for a consultation first: the Agent tool with subagent_type "${AGENT}" and the prompt "moment: plan". After reading its guidance, this write can be repeated.`,
+        `${GATE_MISSING} The project rule asks for a consultation first: the Agent tool with subagent_type "${AGENT}" and the prompt "moment: plan". After reading its guidance, this write can be repeated.`,
     },
   });
 }

@@ -14,6 +14,10 @@ const MOMENT_ALIASES = {
   final: 'final', done: 'final', finish: 'final', fin: 'final', terminado: 'final',
 };
 
+// How the write gate starts its two refusals. The condenser recognizes them.
+export const GATE_MISSING = 'This is the first write and the advisor has not been consulted yet.';
+export const GATE_RUNNING = 'The advisor is still working and its verdict has not arrived yet.';
+
 export function parseMoment(text) {
   if (!text || typeof text !== 'string') return null;
   const m = text.match(/\b(?:moment|momento)\s*[:=]\s*([a-záéíóúñ]+)/i);
