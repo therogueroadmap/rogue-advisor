@@ -149,9 +149,9 @@ Checked against the official Claude Code documentation (hooks, plugins, subagent
 - `Stop` blocks finishing with `decision: "block"`, and `SubagentStop` provides `agent_transcript_path`.
 - Plugin options reach the hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`.
 
-Tested: `test/run-tests.mjs` (192 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, answers that are late, cut off or missing, earlier guidance, the reports of background subagents and the log report. `claude plugin validate` passes. The whole suite passes on Windows with Node.js 24. It leaves the repository untouched; add `--write-samples` to regenerate `test/sample-output/`.
+Tested: `test/run-tests.mjs` (194 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, answers that are late, cut off or missing, earlier guidance, the reports of background subagents and the log report. `claude plugin validate` passes. The whole suite passes on Windows with Node.js 24. It leaves the repository untouched; add `--write-samples` to regenerate `test/sample-output/`.
 
-Run in real sessions, on Windows (the last one with Claude Code 2.1.354): the first-write gate, the prompt rewrite, plan and final consultations, the wait for their answers within the turn, packets rebuilt when the advisor opens them, the plan guidance in the final packet, the report of a background subagent in the packet, and the log.
+Run in real sessions, on Windows (the last one with Claude Code 2.1.355): the first-write gate, the prompt rewrite, plan and final consultations, the wait for their answers within the turn, packets rebuilt when the advisor opens them, the plan guidance in the final packet, the report of a background subagent in the packet, and the log.
 
 Not verified yet:
 

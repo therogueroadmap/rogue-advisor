@@ -373,6 +373,7 @@ function storeRun(answer, usage) {
   const last = answer.last;
   const done = {
     advice: answer.advice,
+    passing: answer.passing,
     usage,
     toolUses: answer.toolUses,
     finalRequestTokens: last
@@ -484,13 +485,15 @@ function onPostAgent() {
   const returned = Array.isArray(tr.content)
     ? tr.content.map((b) => (b && b.text) || '').join('\n')
     : (typeof tr === 'string' ? tr : '');
-  const done = tr.agentId && st.agentDone ? st.agentDone[tr.agentId] : null;
-  const advice = returned.trim() || (done ? done.advice : '');
+  const file = tr.agentId && input.transcript_path
+    ? input.transcript_path.replace(/\.jsonl$/, '') + `/subagents/agent-${tr.agentId}.jsonl` : null;
+  // Of an advisor that was cut off, the result can be a text that led to a call.
+  const own = (tr.agentId && st.agentDone && st.agentDone[tr.agentId]) || (file && readAdvice(file)) || { advice: '', passing: [] };
+  const said = returned.trim();
+  const advice = said && !own.passing.includes(said) ? said : own.advice;
 
   let usage = tr.agentId && st.agentUsage ? st.agentUsage[tr.agentId] : null;
-  if (!usage && tr.agentId && input.transcript_path) {
-    usage = sumUsage(input.transcript_path.replace(/\.jsonl$/, '') + `/subagents/agent-${tr.agentId}.jsonl`);
-  }
+  if (!usage && file) usage = sumUsage(file);
   if (tr.agentId && st.agentUsage) delete st.agentUsage[tr.agentId];
   if (tr.agentId && st.agentDone) delete st.agentDone[tr.agentId];
 

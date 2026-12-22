@@ -581,7 +581,23 @@ ok(isNone(cutOff), 'answer: a text before a call is not one when the advisor is 
 ok(isNone(cutOffLast), 'answer: nor when the last message is that same text');
 ok(isNone(halfWritten), 'answer: nor when the call itself has not been written yet');
 
-const [emptyFront, savedFront, unknown, nameless] = await Promise.all([
+// The advisor was cut off in the foreground, so its result is a text that led to a call.
+const cutFront = async (sid, viaStop) => {
+  const own = { transcript_path: path.join(tmp, sid + '.jsonl') };
+  fs.copyFileSync(transcript, own.transcript_path);
+  await edge(sid, 'pre-agent', { ...agentUse('c1'), ...own });
+  if (viaStop) await stopped(sid, 'gc1', intro);
+  else {
+    fs.mkdirSync(path.join(tmp, sid, 'subagents'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, sid, 'subagents', 'agent-gc1.jsonl'), intro);
+  }
+  await edge(sid, 'post-agent', { ...agentUse('c1'), ...own, ...inForeground('gc1', INTRO) });
+  const st = stateOf(sid);
+  return st.consults === 0 && st.failedConsults === 1 && !st.advice.length && denied(await edge(sid, 'gate', edit));
+};
+const [cutStop, cutFile, emptyFront, savedFront, unknown, nameless] = await Promise.all([
+  cutFront('e-front-cut', true),
+  cutFront('e-front-cut-file', false),
   (async (sid) => {
     let closed;
     await edge(sid, 'post-write', edit);
@@ -615,6 +631,8 @@ const [emptyFront, savedFront, unknown, nameless] = await Promise.all([
 ]);
 ok(emptyFront.closed && emptyFront.st.consults === 0 && emptyFront.st.wroteSinceConsult, 'foreground: a consultation with no answer is not a review');
 ok(emptyFront.st.failedConsults === 2 && emptyFront.bypassed, 'foreground: two in a row with no answer open the gate');
+ok(cutStop, 'foreground: a text before a call is not an answer when the advisor is cut off');
+ok(cutFile, 'foreground: nor when only its transcript tells');
 ok(savedFront.text === REAL && savedFront.open, 'foreground: an empty result falls back to the transcript of the advisor');
 ok(denied(unknown.during) && unknown.during.hookSpecificOutput.permissionDecisionReason.includes(GATE_RUNNING), 'launch the plugin did not prepare: is still running, not a review');
 ok((unknown.said || '').includes('Real guidance.') && unknown.open, 'launch the plugin did not prepare: its answer is handed over and counts');
