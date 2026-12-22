@@ -82,6 +82,8 @@ function onSessionStart() {
 }
 
 function onPrompt() {
+  // Background work, the advisor's included, reports back through this same event.
+  if (/^\s*<(task-notification|agent-message)[\s>]/.test(input.prompt || '')) return;
   const st = loadState(sid);
   st.consultedSincePrompt = false;
   st.finalBlocks = 0;

@@ -334,6 +334,16 @@ for (let i = 0; i < 25; i++) {
 }
 ok(clean === 25, `state: simultaneous hooks do not overwrite each other (${clean} of 25)`);
 
+bgBase.session_id = 'bg-scope';
+const scoped = (ev, extra) => spawnSync(process.execPath, [path.join(scripts, 'hook.mjs'), ev], { input: JSON.stringify({ ...bgBase, ...extra }), env: { ...bgEnv, CLAUDE_PLUGIN_OPTION_GATE_SCOPE: 'prompt' }, encoding: 'utf8' }).stdout;
+launch('scope', 'agentscope');
+finish('agentscope', handback('VERDICT: CONTINUE'));
+scoped('prompt', { prompt: '<agent-message from="agentscope">VERDICT: CONTINUE</agent-message>' });
+scoped('prompt', { prompt: '<task-notification>\n<task-id>t1</task-id>\n</task-notification>' });
+ok(scoped('gate', edit) === '', 'gate per message: what a background task reports is not a new message');
+scoped('prompt', { prompt: 'now do something else' });
+ok(scoped('gate', edit).includes('deny'), 'gate per message: a message from the user closes it again');
+
 console.log('Waiting for the answer');
 // Launches the advisor with a real wait, and answers after `delay` ms.
 async function waitFor(name, wait, delay, content) {
