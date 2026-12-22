@@ -34,6 +34,8 @@ Every packet carries the user's messages and the errors in full (up to 6,000 to 
 | `pivot` | Same as stuck, plus the executor's initial approach after the last request. |
 | `final` | The executor's last words, the files touched, `git status`, `git diff HEAD`, the content of new untracked files, the last 3 test or lint runs (with their full ending, where failures are) and recent errors. |
 
+From the second consultation on, every packet also carries the advisor's last 5 answers in this session, as the original advisor would see them: in the walkthrough, where each one arrived, or in a section of their own for `final`. The plugin keeps them in the session state, so a packet built by hand with `condense.mjs` does not have them.
+
 `test/sample-output/` has packets generated from a sample session.
 
 ## Requirements
@@ -117,16 +119,16 @@ Checked against the official Claude Code documentation (hooks, plugins, subagent
 - `Stop` blocks finishing with `decision: "block"`, and `SubagentStop` provides `agent_transcript_path`.
 - Plugin options reach the hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`.
 
-Tested: `test/run-tests.mjs` (91 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts and the report. `claude plugin validate` passes. The suite does not start on Windows as it is, because it imports the scripts by plain path. With those imports adapted, 90 pass there and one fails: it expects `/` in a path that Windows writes with `\`.
+Tested: `test/run-tests.mjs` (107 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, earlier guidance and the report. `claude plugin validate` passes. The suite does not start on Windows as it is, because it imports the scripts by plain path. With those imports adapted, 106 pass there and one fails: it expects `/` in a path that Windows writes with `\`.
 
-Run in real sessions, on Windows (the last one with Claude Code 2.1.354): the first-write gate, the prompt rewrite, plan and final consultations in the background, packets rebuilt when the advisor opens them, and the log.
+Run in real sessions, on Windows (the last one with Claude Code 2.1.354): the first-write gate, the prompt rewrite, plan and final consultations in the background, packets rebuilt when the advisor opens them, the plan guidance in the final packet, and the log.
 
 Not verified yet:
 
 - **The JSONL transcript format** is not a public API, so a Claude Code update can change it. The reader follows the shape of API messages (text, thinking, tool_use and tool_result blocks) and skips what it does not recognize. In the real sessions reviewed, thinking blocks came empty: the executor's visible text is all the packet holds of its reasoning.
 - **Transcript lag**: Claude Code can hold back the response that calls the advisor for as long as the hook on that call runs, so the packet is completed when the advisor opens it. That second hook waits up to 2 seconds. If the response still does not show up, the advisor gets the fallback packet, without the executor's last words, and the log keeps `packet_complete: false`.
 - **The filter of the Read hook** (`Read(//**/consultation-*-packet.md)`) keeps Node from starting on every other Read. It was checked on Windows only. If it did not match on another system, fallback packets would not be rebuilt.
-- **Only in tests, not in a real session**: a write blocked while a consultation is running, the final review that the stop hook asks for, giving up after 2 failed consultations, trimmed packets, and the stuck and pivot moments.
+- **Only in tests, not in a real session**: a write blocked while a consultation is running, the final review that the stop hook asks for, giving up after 2 failed consultations, trimmed packets, the stuck and pivot moments, and guidance from a consultation that the executor waited for.
 - **Read permissions**: the packet goes to the session's scratchpad. If your version does not report one, it goes to the plugin's data folder, and the advisor might ask for permission to read it. If so, add the rule `Read(~/.claude/plugins/data/**)`.
 - **State-changing commands**: the list of read-only commands is a heuristic. When in doubt, a command counts as a write.
 

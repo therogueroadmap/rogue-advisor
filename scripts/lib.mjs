@@ -99,6 +99,7 @@ export function freshState() {
     pendingMoment: null,
     pending: {},      // tool_use_id -> { id, moment }
     agentUsage: {},   // agent_id -> token usage of the subagent
+    advice: [],       // last answers: { toolUseId, moment, text, at }
   };
 }
 

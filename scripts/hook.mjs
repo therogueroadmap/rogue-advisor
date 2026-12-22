@@ -6,7 +6,7 @@ import {
   readStdinJson, options, loadState, saveState, freshState, appendLog, emit, dataDir,
   isAdvisorType, toolChangesState, parseMoment, withStateLock,
 } from './lib.mjs';
-import { parseTranscript, buildPacket, eventsBefore, gitSnapshot, estimateTokens, fullRenderChars } from './condense.mjs';
+import { parseTranscript, buildPacket, eventsBefore, withAdvice, gitSnapshot, estimateTokens, fullRenderChars } from './condense.mjs';
 
 const AGENT = 'rogue-advisor:advisor';
 
@@ -16,6 +16,8 @@ const PENDING_MAX_MS = 10 * 60 * 1000;
 const MAX_FAILED = 2;
 // How long the advisor's first Read waits for the response that launched it.
 const RESPONSE_WAIT_MS = 2000;
+// How many of its earlier answers the advisor sees.
+const MAX_ADVICE = 5;
 
 // Accepts the English verdicts and their Spanish equivalents.
 const VERDICTS = { CONTINUE: 'CONTINUE', ADJUST: 'ADJUST', CHANGE: 'CHANGE', SEGUIR: 'CONTINUE', AJUSTAR: 'ADJUST', CAMBIAR: 'CHANGE' };
@@ -174,7 +176,7 @@ function onPreAgent() {
     moment_source: parseMoment(ti.prompt) ? 'executor' : (st.pendingMoment ? 'hook' : 'automatic'),
     mode: opts.mode, model_requested: opts.model, packet_file: packetFile,
   };
-  writePacket({ entry, fullFile, events, repo, bytes, complete: !!before });
+  writePacket({ entry, fullFile, events: withAdvice(events, st.advice), repo, bytes, complete: !!before });
   if (!before) fs.writeFileSync(repoFile, JSON.stringify(repo));
 
   // Loaded again: other hooks may have changed the state meanwhile.
@@ -183,7 +185,7 @@ function onPreAgent() {
     now.pending = now.pending || {};
     now.pending[input.tool_use_id || id] = {
       id, moment, dir, n, startedAt: Date.now(),
-      ...(before ? {} : { rebuild: { entry, fullFile, repoFile } }),
+      ...(before ? {} : { rebuild: { entry, fullFile, repoFile, advice: st.advice } }),
     };
     saveState(sid, now);
   });
@@ -259,7 +261,7 @@ async function onPreRead() {
     // Without the response the first packet stays as it was.
     if (before) {
       const repo = JSON.parse(fs.readFileSync(rebuild.repoFile, 'utf8'));
-      writePacket({ entry: rebuild.entry, fullFile: rebuild.fullFile, events: before, repo, bytes, complete: true });
+      writePacket({ entry: rebuild.entry, fullFile: rebuild.fullFile, events: withAdvice(before, rebuild.advice), repo, bytes, complete: true });
     }
   } finally {
     fs.rmSync(rebuild.repoFile, { force: true });
@@ -347,7 +349,7 @@ function storeRun(answer, usage) {
   if (found) {
     const [key, pend] = found;
     delete st.pending[key];
-    finishBackground(st, pend, done);
+    finishBackground(st, pend, done, key);
   } else {
     // PostToolUse has not run yet: keep the run for it.
     st.agentUsage = st.agentUsage || {};
@@ -358,7 +360,7 @@ function storeRun(answer, usage) {
   saveState(sid, st);
 }
 
-function finishBackground(st, pend, done) {
+function finishBackground(st, pend, done, toolUseId) {
   record(st, pend, {
     advice: done.advice,
     usage: done.usage,
@@ -366,7 +368,7 @@ function finishBackground(st, pend, done) {
     durationMs: Date.now() - pend.startedAt,
     toolUses: done.toolUses,
     finalRequestTokens: done.finalRequestTokens,
-  });
+  }, toolUseId);
   // Without an answer there was no review: the gate stays closed. The count
   // survives new prompts, which the hand-back itself triggers.
   if (!done.advice) {
@@ -377,7 +379,7 @@ function finishBackground(st, pend, done) {
   st.wroteSinceConsult = (st.writeSeq || 0) !== pend.writeSeq;
 }
 
-function record(st, pend, run) {
+function record(st, pend, run, toolUseId) {
   const vm = run.advice.match(/(?:VERDICT|VEREDICTO):\s*(CONTINUE|ADJUST|CHANGE|SEGUIR|AJUSTAR|CAMBIAR)/i);
   const verdict = vm ? VERDICTS[vm[1].toUpperCase()] : null;
 
@@ -385,6 +387,11 @@ function record(st, pend, run) {
   if (pend && run.advice) {
     adviceFile = path.join(pend.dir, `consultation-${pend.n}-${pend.moment}-answer.md`);
     try { fs.writeFileSync(adviceFile, run.advice); } catch { adviceFile = null; }
+  }
+
+  if (run.advice) {
+    const given = { toolUseId, moment: pend ? pend.moment : null, text: run.advice, at: new Date().toISOString() };
+    st.advice = [...st.advice, given].slice(-MAX_ADVICE);
   }
 
   appendLog({
@@ -421,7 +428,7 @@ function onPostAgent() {
       delete st.pending[input.tool_use_id];
       delete st.agentDone[tr.agentId];
       delete st.agentUsage[tr.agentId];
-      finishBackground(st, pend, done);
+      finishBackground(st, pend, done, input.tool_use_id);
     }
     saveState(sid, st);
     return;
@@ -442,7 +449,7 @@ function onPostAgent() {
   record(st, pend, {
     advice, usage, resolvedModel: tr.resolvedModel, durationMs: tr.totalDurationMs,
     toolUses: tr.totalToolUseCount, finalRequestTokens: tr.totalTokens,
-  });
+  }, input.tool_use_id);
   markConsulted(st);
   st.wroteSinceConsult = false;
   saveState(sid, st);

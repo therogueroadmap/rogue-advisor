@@ -7,6 +7,7 @@
 - A consultation that ends with no answer no longer counts as a review. After 2 in a row the plugin stops insisting.
 - Hooks that run at the same time no longer overwrite each other's session state.
 - Packets that missed the executor's last words, because Claude Code had not written them to the transcript yet. The packet now ends right before the call to the advisor, and if that response was missing it is rebuilt when the advisor opens it.
+- The advisor did not see its own earlier guidance. Packets now carry its last 5 answers in the session, apart from the user's requests.
 
 ### Added
 - `packet_complete` in the consultation log.

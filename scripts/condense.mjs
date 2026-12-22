@@ -161,6 +161,7 @@ function renderEvent(ev, cutter, L) {
   switch (ev.kind) {
     case 'user': return `\n### User (message ${ev.n})\n${ev.text}\n`;
     case 'summary': return `\n### Compaction summary (written by Claude Code)\n${cutter.cut(ev.text, 4000)}\n`;
+    case 'advice': return `\n[Advisor · moment: ${ev.moment || 'unknown'}] ${ev.text}\n`;
     case 'compact': return `\n— ${ev.text} —\n`;
     case 'assistant': return `\n[Executor] ${cutter.cut(ev.text, L.assistant)}\n`;
     case 'thinking': return `\n[Executor reasoning] ${cutter.cut(ev.text, L.thinking)}\n`;
@@ -178,6 +179,7 @@ function renderEvent(ev, cutter, L) {
 function oneLiner(ev) {
   if (ev.kind === 'tool') return `- ${ev.name}: ${shortArg(ev)}`;
   if (ev.kind === 'result' && ev.isError) return `  ↳ ERROR: ${ev.text.replace(/\s+/g, ' ').slice(0, 160)}`;
+  if (ev.kind === 'advice') return `- Advisor answered (moment: ${ev.moment || 'unknown'}): ${ev.text.replace(/\s+/g, ' ')}`;
   return null;
 }
 
@@ -303,6 +305,20 @@ export function eventsBefore(events, toolUseId) {
   return i < 0 ? null : events.slice(0, i);
 }
 
+// Adds the advisor's earlier answers where they reached the session. When the
+// executor waited for one, it takes the place of the result of its call.
+export function withAdvice(events, advice = []) {
+  const out = [...events];
+  for (const { toolUseId, moment, text, at } of advice) {
+    const ev = { kind: 'advice', ts: at, moment, text };
+    const own = out.findIndex((e) => e.kind === 'result' && e.id === toolUseId && e.text.includes(text));
+    if (own >= 0) { out[own] = ev; continue; }
+    const next = out.findIndex((e) => e.ts && Date.parse(e.ts) > Date.parse(at));
+    out.splice(next < 0 ? out.length : next, 0, ev);
+  }
+  return out;
+}
+
 export function buildPacket({ events, moment = 'plan', mode = 'condensed', cwd = null, repo = gitSnapshot(cwd, moment) }) {
   const condensed = mode !== 'full';
   const cutter = new Cutter(condensed);
@@ -346,7 +362,10 @@ export function buildPacket({ events, moment = 'plan', mode = 'condensed', cwd =
     parts.push(compactList(events.slice(0, start), '## Earlier walkthrough (one line per call)'));
     parts.push(walkthrough(events.slice(start), cutter, LIMITS.detail, '## History of the problem and the attempts (detailed)'));
   } else if (moment === 'final') {
-    // Requirements (above), the executor's closing words, changes, tests.
+    // Requirements (above), earlier guidance, the executor's closing words, changes, tests.
+    const advice = events.filter((e) => e.kind === 'advice');
+    if (advice.length) parts.push('## Previous advisor guidance\n' + advice.map((e) => renderEvent(e, cutter, LIMITS.detail)).join(''));
+
     let lastTool = -1;
     events.forEach((e, i) => { if (e.kind === 'tool') lastTool = i; });
     const closing = events.slice(lastTool + 1).filter((e) => e.kind === 'assistant' || e.kind === 'thinking');
@@ -380,7 +399,7 @@ export function buildPacket({ events, moment = 'plan', mode = 'condensed', cwd =
 
     const recentErrors = events.slice(-20).filter((e) => e.kind === 'result' && e.isError);
     if (recentErrors.length) parts.push('## Errors in the last 20 events\n' + recentErrors.map((e) => renderEvent(e, cutter, LIMITS.detail)).join(''));
-    parts.push(compactList(events, '## Full walkthrough (one line per call)'));
+    parts.push(compactList(events.map((e) => (e.kind === 'advice' ? { ...e, text: 'see above' } : e)), '## Full walkthrough (one line per call)'));
   }
 
   return finish(parts, cutter);

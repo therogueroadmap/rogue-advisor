@@ -9,7 +9,7 @@ import { makeFixture } from './make-fixture.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const scripts = path.join(here, '..', 'scripts');
-const { parseTranscript, buildPacket } = await import(path.join(scripts, 'condense.mjs'));
+const { parseTranscript, buildPacket, withAdvice } = await import(path.join(scripts, 'condense.mjs'));
 const { isStateChangingCommand, parseMoment } = await import(path.join(scripts, 'lib.mjs'));
 
 let pass = 0, fail = 0;
@@ -59,6 +59,20 @@ console.log('Full mode');
 const full = buildPacket({ events, moment: 'plan', mode: 'full', cwd: repo });
 ok(full.trimmed === 0 && full.packet.includes('filler line number 200'), 'trims nothing');
 ok(full.packet.length > plan.packet.length, `is longer (${full.packet.length} versus ${plan.packet.length} characters)`);
+
+console.log('Earlier guidance in the packets');
+const errorAt = events.findIndex((e) => e.kind === 'result' && e.isError);
+const given = { toolUseId: 'old', moment: 'plan', text: 'VERDICT: ADJUST\nEARLIER GUIDANCE: keep the signature.', at: events[errorAt].ts };
+const advised = withAdvice(events, [given]);
+ok(advised[errorAt + 1].kind === 'advice' && advised.length === events.length + 1, 'goes where it arrived in the session');
+for (const moment of ['plan', 'stuck', 'pivot', 'final']) for (const mode of ['condensed', 'full']) {
+  const { packet } = buildPacket({ events: advised, moment, mode, cwd: repo });
+  const requests = packet.slice(packet.indexOf('## User requests'), packet.indexOf('\n## ', packet.indexOf('## User requests') + 5));
+  ok(packet.split('EARLIER GUIDANCE').length === 2 && !requests.includes('EARLIER GUIDANCE'), `${moment}, ${mode}: shown once and not as a user request`);
+}
+ok(buildPacket({ events: advised, moment: 'final', cwd: repo }).packet.includes('## Previous advisor guidance'), 'final: has its own section');
+const waited = [...events, { kind: 'tool', id: 'old', name: 'Agent', input: {} }, { kind: 'result', id: 'old', text: given.text + '\nagentId: 1' }];
+ok(withAdvice(waited, [given]).filter((e) => (e.text || '').includes('EARLIER GUIDANCE')).length === 1, 'replaces the call result when the executor waited for it');
 
 console.log('Command classification');
 const ro = ['ls -la', 'git status', 'git -C repo diff HEAD', 'cat a.txt | grep x', 'find . -name "*.ts"', 'node --version', 'rg foo src', 'git log --oneline -5', 'echo hola 2>&1', 'grep -r x . > /dev/null', 'Get-ChildItem'];
@@ -129,6 +143,7 @@ r = hook('pre-agent', { hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_
 ok(/Moment: final/.test(r.out.hookSpecificOutput.updatedInput.prompt), 'consultation: without a moment, uses the one the stop asked for');
 hook('post-agent', { hook_event_name: 'PostToolUse', tool_name: 'Agent', tool_use_id: 'toolu_adv2', tool_input: { subagent_type: 'rogue-advisor:advisor' },
   tool_response: { agentId: 'zzz', content: [{ type: 'text', text: 'VERDICT: CONTINUE' }], totalDurationMs: 3000, totalTokens: 5000 } });
+ok(fs.readFileSync(r.out.hookSpecificOutput.updatedInput.prompt.match(/Condensed packet: (.+)/)[1], 'utf8').includes('Use a tolerance in the test.'), 'consultation: the packet holds the earlier guidance');
 r = hook('stop', { hook_event_name: 'Stop', stop_hook_active: false });
 ok(r.out === null, 'stop: lets the session finish after the final consultation');
 
@@ -291,6 +306,25 @@ lateFile = lateSession('late-4');
 fs.appendFileSync(lateFile, jsonl('l4', [{ type: 'text', text: 'ALREADY WRITTEN' }, agentCall('late4')]));
 latePkt = consult('late4');
 ok(fs.readFileSync(latePkt, 'utf8').includes('ALREADY WRITTEN') && lateLog().at(-1).packet_complete, 'launch: the packet is complete when the response is already there');
+
+lateFile = lateSession('late-5');
+launch('g1', 'agentg1');
+finish('agentg1', handback('VERDICT: ADJUST\nGUIDANCE BEFORE THE CALL'));
+launch('g2', 'agentg2');
+finish('agentg2', []);
+latePkt = consult('g3');
+launch('g4', 'agentg4');
+finish('agentg4', handback('VERDICT: CHANGE\nGUIDANCE AFTER THE CALL'));
+fs.appendFileSync(lateFile, jsonl('l5', [{ type: 'text', text: 'CLOSING' }, agentCall('g3')]));
+bg('pre-read', readBy(latePkt, ADVISOR));
+lateText = fs.readFileSync(latePkt, 'utf8');
+ok(lateText.includes('CLOSING') && lateText.includes('GUIDANCE BEFORE THE CALL') && !lateText.includes('GUIDANCE AFTER THE CALL'), 'read: a rebuilt packet keeps only the guidance given before the call');
+const kept = () => JSON.parse(fs.readFileSync(path.join(bgData, 'state', 'late-5.json'), 'utf8')).advice;
+ok(kept().length === 2, 'state: a consultation with no answer adds no guidance');
+for (let i = 0; i < 5; i++) { launch(`m${i}`, `agentm${i}`); finish(`agentm${i}`, handback(`VERDICT: CONTINUE\nNumber ${i}`)); }
+ok(kept().length === 5 && kept()[4].text.includes('Number 4'), 'state: keeps the last 5');
+bg('session-start', { source: 'clear' });
+ok(kept().length === 0, 'state: a cleared session starts without guidance');
 
 const hooksJson = JSON.parse(fs.readFileSync(path.join(here, '..', 'hooks', 'hooks.json'), 'utf8'));
 const readHook = hooksJson.hooks.PreToolUse.find((h) => h.matcher === 'Read');
