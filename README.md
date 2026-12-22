@@ -118,6 +118,17 @@ A fair comparison:
 2. Switch `packet_mode` to `full` and run tasks of similar size.
 3. Compare real tokens per consultation and the share of consultations that changed course. If condensed costs clearly less and changes course about as often, it pays off.
 
+A small comparison is behind the defaults: 6 advisor runs on Fable over 2 real sessions, cut right before a consultation of the original advisor. Each cell is a single run, so small differences prove nothing.
+
+| | Condensed, 80 words | Full, 80 words | Condensed, 240 words |
+|---|---|---|---|
+| New input tokens | 24,029 and 21,050 | 91,333 and 34,213 | 24,007 and 21,050 |
+| Seconds | 16 and 12 | 31 and 25 | 30 and 20 |
+| Share of the packet it read | 100% and 100% | 100% and 22% | 100% and 100% |
+| Findings of the original it repeated | 0 of 2 and 2 of 4 | 0 of 2 and 3 of 4 | 0 of 2 and 2 of 4 |
+
+The verdict was ADJUST in all six. Full mode showed no clear advantage for its cost, and in a long session the advisor may read only part of it.
+
 Estimated tokens use about 3.6 characters per token; real tokens come from the usage the API reports.
 
 ## What is verified and what is not
@@ -146,6 +157,7 @@ Not verified yet:
 ## Differences from the original advisor
 
 - The original also saw the system prompt and tool definitions; this one sees the requests, reasoning, calls and results, plus the code if it opens it.
+- What a background subagent reports back to the executor is not in the packet, only the notice that it finished and what the executor says about it.
 - No advisor-side cache. The packet is what keeps each consultation cheaper.
 - The executor cannot ask it questions in the call, by design: the hook discards that text. To raise a conflict with earlier guidance, the executor states it in its visible response before consulting again, and the packet carries it.
 - The original never forces a consultation. This one can, with `enforce` on.
@@ -160,7 +172,7 @@ node scripts/condense.mjs <transcript.jsonl> --moment final --cwd <repo> --out o
 
 Transcripts live in `~/.claude/projects/<project-folder>/<session-id>.jsonl`.
 
-Version 0.1.0.
+Version 0.2.0.
 
 ## Status
 
