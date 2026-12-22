@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { GATE_MISSING, GATE_RUNNING } from './lib.mjs';
+import { GATE_MISSING, GATE_RUNNING, isAdvisorType } from './lib.mjs';
 
 // ---------------------------------------------------------------------------
 // 1. Reading the transcript
@@ -59,6 +59,23 @@ function isLocalCommand(text) {
   return name === '/advisor' || (text.startsWith('<command-name>') && !args);
 }
 
+// What a background subagent reports back: Claude Code writes it as a message from
+// a "peer", in the middle of a turn or as a turn of its own, and points to it from
+// the task notification. A subagent that hands nothing back leaves its last words
+// in that notification instead.
+const RESULT_RE = /\n?<result>([\s\S]*?)<\/result>/;
+const NOT_A_REPORT_RE = /^This agent('s report was delivered to you|\s+has not reported yet)/;
+
+function peerReport(text, origin) {
+  if (!origin || origin.kind !== 'peer') return null;
+  const message = text.match(/<agent-message[^>]*>([\s\S]*)<\/agent-message>/);
+  if (!message) return null; // another session, not a subagent
+  if (origin.handbackReportText) return origin.handbackReportText.trim();
+  // The frame that Claude Code adds, and the indentation of every line under it.
+  const framed = message[1].match(/^\s*\[Subagent hand-back\][^\n]*\n([\s\S]*)/);
+  return (framed ? framed[1].replace(/^ {2}/gm, '') : message[1]).trim();
+}
+
 export function parseTranscript(file) {
   let raw;
   try { raw = fs.readFileSync(file, 'utf8'); } catch { return { events: [], bytes: 0 }; }
@@ -66,12 +83,27 @@ export function parseTranscript(file) {
   const seenTool = new Set();
   const seenText = new Set();
   const toolById = new Map();
+  const agentCalls = new Map(); // subagent id -> the call that launched it
+  const seenReport = new Set();
   let n = 0;
+  const addReport = (agentId, text, ts) => {
+    const call = agentCalls.get(agentId) || null;
+    // withAdvice adds the advisor's own answers.
+    if (!text || (call && isAdvisorType(call.input.subagent_type))) return;
+    const key = agentId + ':' + text;
+    if (seenReport.has(key)) return;
+    seenReport.add(key);
+    events.push({ kind: 'report', ts, text, agentId, call });
+  };
   const addUserText = (raw, origin, ts) => {
     const text = raw.replace(REMINDER_RE, '').trim();
     if (!text || isLocalCommand(text)) return;
-    if (isNotification(text, origin)) events.push({ kind: 'notice', ts, text });
-    else events.push({ kind: 'user', ts, text, n: ++n });
+    if (!isNotification(text, origin)) { events.push({ kind: 'user', ts, text, n: ++n }); return; }
+    const agentId = (text.match(/<task-id>(.*?)<\/task-id>/) || [])[1];
+    const result = ((text.match(RESULT_RE) || [])[1] || '').trim();
+    const reported = result && agentCalls.has(agentId) && !NOT_A_REPORT_RE.test(result);
+    events.push({ kind: 'notice', ts, text: reported ? text.replace(RESULT_RE, '') : text });
+    if (reported) addReport(agentId, result, ts);
   };
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
@@ -89,6 +121,7 @@ export function parseTranscript(file) {
     if (q && q.type === 'queued_command') {
       const kind = q.origin && q.origin.kind;
       if (kind === 'human' || kind === 'task-notification') addUserText(textOf(q.prompt), q.origin, ts);
+      else addReport(q.origin && q.origin.senderTaskId, peerReport(textOf(q.prompt), q.origin), ts);
       continue;
     }
     if (o.type !== 'user' && o.type !== 'assistant') continue;
@@ -104,6 +137,8 @@ export function parseTranscript(file) {
         for (const b of content) {
           if (b && b.type === 'tool_result') {
             const tool = toolById.get(b.tool_use_id) || null;
+            const agentId = o.toolUseResult && o.toolUseResult.agentId;
+            if (agentId && tool && !agentCalls.has(agentId)) agentCalls.set(agentId, tool);
             const text = textOf(b.content);
             const blocked = !!b.is_error && isGateRefusal(text);
             if (blocked && tool) tool.blocked = true;
@@ -111,6 +146,8 @@ export function parseTranscript(file) {
           }
         }
       }
+      const report = peerReport(textOf(content), o.origin);
+      if (report !== null) { addReport(o.origin.senderTaskId, report, ts); continue; }
       if (o.isMeta) continue;
       addUserText(textOf(Array.isArray(content) ? content.filter((b) => b && b.type !== 'tool_result') : content), o.origin, ts);
       continue;
@@ -184,13 +221,24 @@ function renderInput(ev, cutter, limitPerField) {
   return s;
 }
 
+// How many of the last subagent reports keep more text than the older ones.
+const RECENT_REPORTS = 5;
+
 // Character limits per kind of event.
 const LIMITS = {
-  plan:   { thinking: 6000, assistant: 4000, input: 800, result: 1500, error: 6000 },
-  detail: { thinking: 6000, assistant: 4000, input: 2000, result: 1200, error: 8000 },
-  tight:  { thinking: 2500, assistant: 2000, input: 400, result: 500, error: 3000 },
-  none:   { thinking: Infinity, assistant: Infinity, input: Infinity, result: Infinity, error: Infinity },
+  plan:   { thinking: 6000, assistant: 4000, input: 800, result: 1500, error: 6000, report: 4000 },
+  detail: { thinking: 6000, assistant: 4000, input: 2000, result: 1200, error: 8000, report: 4000 },
+  tight:  { thinking: 2500, assistant: 2000, input: 400, result: 500, error: 3000, report: 1000 },
+  none:   { thinking: Infinity, assistant: Infinity, input: Infinity, result: Infinity, error: Infinity, report: Infinity },
 };
+
+// Who reports: what it was launched for, its type and its call.
+function reporter({ agentId, call }) {
+  if (!call) return `background subagent ${agentId || ''}`.trim();
+  const { description, subagent_type: type = call.input.skill } = call.input;
+  const what = description ? ` "${String(description).replace(/\s+/g, ' ').replace(/[\[\]]/g, '').slice(0, 100)}"` : '';
+  return `background subagent${what}${type ? ` (${type})` : ''} · call ${call.id.slice(-6)}`;
+}
 
 function renderEvent(ev, cutter, L) {
   switch (ev.kind) {
@@ -198,6 +246,8 @@ function renderEvent(ev, cutter, L) {
     case 'summary': return `\n### Compaction summary (written by Claude Code)\n${cutter.cut(ev.text, 4000)}\n`;
     case 'advice': return `\n[Advisor · moment: ${ev.moment || 'unknown'}] ${ev.text}\n`;
     case 'notice': return `\n[Background task] ${cutter.cut(ev.text, L.result)}\n`;
+    // Indented, so that a heading inside a report does not pass for one of the packet.
+    case 'report': return `\n[Report from ${reporter(ev)} · ${ev.text.length} chars]\n${cutter.cut(ev.text, ev.older ? LIMITS.tight.report : L.report).replace(/^(?=.)/gm, '  ')}\n`;
     case 'compact': return `\n— ${ev.text} —\n`;
     case 'assistant': return `\n[Executor] ${cutter.cut(ev.text, L.assistant)}\n`;
     case 'thinking': return `\n[Executor reasoning] ${cutter.cut(ev.text, L.thinking)}\n`;
@@ -218,6 +268,7 @@ function oneLiner(ev) {
     const summary = (ev.text.match(/<summary>([\s\S]*?)<\/summary>/) || [])[1] || ev.text;
     return `- Background task: ${summary.replace(/\s+/g, ' ').trim().slice(0, 160)}`;
   }
+  if (ev.kind === 'report') return `- Report from ${reporter(ev)}: see above`;
   if (ev.kind === 'result' && ev.isError) return `  ↳ ERROR: ${ev.text.replace(/\s+/g, ' ').slice(0, 160)}`;
   if (ev.kind === 'advice') return `- Advisor answered (moment: ${ev.moment || 'unknown'}): ${ev.text.replace(/\s+/g, ' ')}`;
   return null;
@@ -306,6 +357,13 @@ function compactList(events, title) {
   return lines.length ? `${title}\n${lines.join('\n')}\n` : '';
 }
 
+// Reports whose place in the walkthrough is a single line.
+function reportSection(events, cutter) {
+  const reports = events.filter((e) => e.kind === 'report');
+  if (!reports.length) return '';
+  return '## Reports from background subagents\n' + reports.map((e) => renderEvent(e, cutter, LIMITS.detail)).join('');
+}
+
 function lastUserIndex(events) {
   for (let i = events.length - 1; i >= 0; i--) if (events[i].kind === 'user') return i;
   return -1;
@@ -356,8 +414,10 @@ export function eventsBefore(events, toolUseId) {
 // Adds the advisor's earlier answers where they reached the session. When the
 // executor waited for one, it takes the place of the result of its call.
 export function withAdvice(events, advice = []) {
-  // A notification can repeat an answer that is about to be added.
-  const out = events.filter((e) => e.kind !== 'notice' || !advice.some((a) => e.text.includes(a.text)));
+  // A notification can repeat an answer that is about to be added, and so can a
+  // report whose call is not in the transcript.
+  const out = events.filter((e) => !advice.some((a) =>
+    (e.kind === 'notice' && e.text.includes(a.text)) || (e.kind === 'report' && e.text === a.text.trim())));
   for (const { toolUseId, moment, text, at } of advice) {
     const ev = { kind: 'advice', ts: at, moment, text };
     const own = out.findIndex((e) => e.kind === 'result' && e.id === toolUseId && e.text.includes(text));
@@ -390,6 +450,9 @@ export function buildPacket({ events, moment = 'plan', mode = 'condensed', cwd =
     return finish(parts, cutter);
   }
 
+  const olderReports = new Set(events.filter((e) => e.kind === 'report').slice(0, -RECENT_REPORTS));
+  events = events.map((e) => (olderReports.has(e) ? { ...e, older: true } : e));
+
   parts.push(userBlock(events));
 
   if (moment === 'plan') {
@@ -408,12 +471,15 @@ export function buildPacket({ events, moment = 'plan', mode = 'condensed', cwd =
       const firstPlan = events.slice(lu + 1).find((e) => e.kind === 'thinking' || e.kind === 'assistant');
       if (firstPlan) parts.push('## Executor\'s initial approach after the last request\n' + cutter.cut(firstPlan.text, 6000) + '\n');
     }
+    parts.push(reportSection(events.slice(0, start), cutter));
     parts.push(compactList(events.slice(0, start), '## Earlier walkthrough (one line per call)'));
     parts.push(walkthrough(events.slice(start), cutter, LIMITS.detail, '## History of the problem and the attempts (detailed)'));
   } else if (moment === 'final') {
     // Requirements (above), earlier guidance, the executor's closing words, changes, tests.
     const advice = events.filter((e) => e.kind === 'advice');
     if (advice.length) parts.push('## Previous advisor guidance\n' + advice.map((e) => renderEvent(e, cutter, LIMITS.detail)).join(''));
+
+    parts.push(reportSection(events, cutter));
 
     let lastTool = -1;
     events.forEach((e, i) => { if (e.kind === 'tool') lastTool = i; });

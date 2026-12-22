@@ -11,6 +11,7 @@
 - Packets that missed the executor's last words, because Claude Code had not written them to the transcript yet. The packet now ends right before the call to the advisor, and if that response was missing it is rebuilt when the advisor opens it.
 - The advisor did not see its own earlier guidance. Packets now carry its last 5 answers in the session, apart from the user's requests.
 - Messages that the user sends in the middle of a turn were missing from the packets.
+- What background subagents report back to the executor was missing from the packets. Each report now appears once in every moment and mode, labelled as a subagent's. Condensed packets trim long ones, and the full material keeps them whole.
 - `/advisor`, bare local commands such as `/clear`, their output and task notifications no longer count as user requests. Task notifications stay in the walkthrough.
 - A call blocked by the write gate no longer counts as an error, a test run or a touched file.
 - With `gate_scope` set to `prompt`, the report of a background task, the advisor's own included, closed the write gate again as if the user had written.

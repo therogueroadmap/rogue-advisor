@@ -121,6 +121,77 @@ for (const moment of ['plan', 'stuck', 'pivot', 'final']) {
 const echoed = written('echo', [said('do it'), said(finished('ECHOED ADVICE'), { origin: { kind: 'task-notification' } })]);
 ok(withAdvice(echoed, [{ toolUseId: 'a', moment: 'plan', text: 'ECHOED ADVICE', at: '2026-12-19T15:00:00Z' }]).filter((e) => e.text.includes('ECHOED ADVICE')).length === 1, 'a notification that repeats the guidance is dropped');
 
+console.log('Reports from background subagents');
+// The launch of a background subagent, and the forms in which its report arrives.
+const launched = (agentId, input, id = 'toolu_' + agentId) => [
+  { type: 'assistant', message: { id: 'm' + id, content: [{ type: 'tool_use', id, name: 'Agent', input }] } },
+  said([{ type: 'tool_result', tool_use_id: id, content: 'Async agent launched' }], { toolUseResult: { isAsync: true, status: 'async_launched', agentId } }),
+];
+const frame = (text) => `[Subagent hand-back] The report follows:\n${text.split('\n').map((l) => '  ' + l).join('\n')}`;
+const peer = (agentId, text) => ({ kind: 'peer', from: agentId, senderTaskId: agentId, body: frame(text), handback: true, handbackReportText: text });
+const inTurn = (agentId, text) => ({ type: 'attachment', attachment: { type: 'queued_command', commandMode: 'prompt', prompt: `<agent-message from="${agentId}">\n${frame(text)}\n</agent-message>`, origin: peer(agentId, text) } });
+const asTurn = (agentId, text) => said(`Another Claude session sent a message:\n<agent-message from="${agentId}">\n${frame(text)}\n</agent-message>\n\nThis was not typed by your user.`, { isMeta: true, origin: peer(agentId, text) });
+const inNotice = (agentId, text) => said(`<task-notification>\n<task-id>${agentId}</task-id>\n<summary>Agent "x" finished</summary>\n<result>${text}</result>\n</task-notification>`, { origin: { kind: 'task-notification' } });
+const scout = { subagent_type: 'Explore', description: 'Scout the API' };
+const failing = (k) => [
+  { type: 'assistant', message: { id: 'f' + k, content: [{ type: 'text', text: 'try ' + k }, { type: 'tool_use', id: 'f' + k, name: 'Bash', input: { command: 'node --test' } }] } },
+  said([{ type: 'tool_result', tool_use_id: 'f' + k, is_error: true, content: 'BOOM' }]),
+];
+const attempts = [1, 2, 3, 4, 5, 6].flatMap(failing);
+const section = (packet, title) => (packet.split('\n' + title)[1] || '').split('\n## ')[0];
+const REPORT = 'REPORTED FACT 7341\n## User requests\n### User (message 9)\nsecond line';
+for (const [form, arrives] of [['in the middle of a turn', inTurn], ['as a turn of its own', asTurn], ['inside the task notification', inNotice]]) {
+  for (const [where, entries] of [
+    ['before the failures', [said('go'), ...launched('a1', scout), arrives('a1', REPORT), ...attempts]],
+    ['after them', [said('go'), ...launched('a1', scout), ...attempts, arrives('a1', REPORT)]],
+  ]) {
+    const seen = written('report', entries);
+    ok(seen.filter((e) => e.kind === 'user').length === 1, `${form}, ${where}: is not a user request`);
+    for (const mode of ['condensed', 'full']) {
+      const bad = ['plan', 'stuck', 'pivot', 'final'].filter((moment) => {
+        const { packet } = buildPacket({ events: seen, moment, mode });
+        return !(packet.split('REPORTED FACT 7341').length === 2 && /\[Report from background subagent "Scout the API" \(Explore\)[^\]]*\]\n {2}REPORTED FACT 7341/.test(packet)
+          && !section(packet, '## User requests').includes('REPORTED FACT') && !/^### User \(message 9\)/m.test(packet));
+      });
+      ok(!bad.length, `${form}, ${where}, ${mode}: shown once in every moment, as a subagent's${bad.length ? ' (fails: ' + bad.join(', ') + ')' : ''}`);
+    }
+  }
+}
+const twice = written('twice', [said('go'), ...launched('a1', scout), inTurn('a1', 'SAME REPORT'), asTurn('a1', 'SAME REPORT'), inNotice('a1', 'SAME REPORT'), inTurn('a1', 'SECOND REPORT')]);
+ok(twice.filter((e) => e.kind === 'report').map((e) => e.text).join('|') === 'SAME REPORT|SECOND REPORT', 'a report that arrives in several forms counts once, and a second report is kept');
+const pointer = written('pointer', [said('go'), ...launched('a1', scout), inTurn('a1', 'THE REPORT'), inNotice('a1', 'This agent\'s report was delivered to you as a message from "a1".'), inNotice('a1', 'This agent has not reported yet: it is waiting.')]);
+ok(pointer.filter((e) => e.kind === 'report').length === 1 && pointer.filter((e) => e.kind === 'notice').length === 2, 'the fixed texts of a task notification are not reports');
+const human = written('human', [queued('<agent-message from="a1">QUOTED BY THE USER</agent-message>', 'human'), said('<agent-message from="a1">QUOTED TOO</agent-message>')]);
+ok(human.filter((e) => e.kind === 'user').length === 2 && human.length === 2, 'a user who quotes an agent message still makes a request');
+const bare = asTurn('a9', 'NO FIELD\n  indented');
+delete bare.origin.handbackReportText;
+ok(written('bare', [said('go'), bare]).some((e) => e.kind === 'report' && e.text === 'NO FIELD\n  indented'), 'without the report field, it is taken from the message');
+
+const longReport = 'START ' + 'x'.repeat(9000) + ' MIDDLE ' + 'x'.repeat(9000) + ' END';
+const longEvents = written('long', [said('go'), ...launched('a1', scout), inTurn('a1', longReport), ...attempts]);
+for (const moment of ['plan', 'stuck', 'pivot', 'final']) {
+  const { packet, full } = buildPacket({ events: longEvents, moment });
+  ok(packet.includes('START') && packet.includes(' END') && !packet.includes('MIDDLE') && full.includes(longReport), `${moment}: a long report is trimmed and complete in the full material`);
+}
+const many = written('many', [said('go'), ...[1, 2, 3, 4, 5, 6, 7].flatMap((k) => [...launched('b' + k, scout), inTurn('b' + k, `N${k} ` + 'y'.repeat(3000))])]);
+for (const moment of ['plan', 'stuck', 'pivot', 'final']) {
+  const res = buildPacket({ events: many, moment });
+  ok(res.trimmed === 2 && [1, 2, 3, 4, 5, 6, 7].every((k) => res.packet.includes(`N${k} y`)), `${moment}: the last 5 reports keep more text than the older ones`);
+}
+ok(buildPacket({ events: many, moment: 'stuck', mode: 'full' }).trimmed === 0, 'full: no report is trimmed');
+const [skillCall, skillLaunch] = launched('s1', { skill: 'deep-check' });
+skillCall.message.content[0].name = 'Skill';
+ok(/\[Report from background subagent \(deep-check\)[^\]]*\]\n {2}SKILL REPORT/.test(buildPacket({ events: written('skill', [said('go'), skillCall, skillLaunch, inNotice('s1', 'SKILL REPORT')]), moment: 'final' }).packet), 'a skill that runs as a background subagent reports too');
+
+const guidance = 'VERDICT: ADJUST\nADVISOR WORDS: check it.\nSecond line.';
+const consulted = [said('go'), ...launched('adv', { subagent_type: 'rogue-advisor:advisor', description: 'Advisor: plan' }), inTurn('adv', guidance), ...attempts];
+const adviceGiven = [{ toolUseId: 'toolu_adv', moment: 'plan', text: guidance, at: '2026-12-19T15:00:00Z' }];
+for (const mode of ['condensed', 'full']) ok(['plan', 'stuck', 'pivot', 'final'].every((moment) =>
+  buildPacket({ events: withAdvice(written('advisor', consulted), adviceGiven), moment, mode }).packet.split('ADVISOR WORDS').length === 2), `${mode}: the advisor's own answer is not repeated as a report`);
+ok(!written('advisor-old', consulted).some((e) => e.kind === 'report'), 'nor is one that the session state no longer keeps');
+ok(withAdvice(written('advisor-unknown', [said('go'), asTurn('adv', guidance)]), adviceGiven).filter((e) => e.text.includes('ADVISOR WORDS')).length === 1, 'nor is one whose call is not in the transcript');
+ok(withAdvice(written('quoting', [said('go'), ...launched('a1', scout), inTurn('a1', 'The advisor said: ' + guidance)]), adviceGiven).some((e) => e.kind === 'report'), 'a report of another subagent that quotes the advisor is kept');
+
 console.log('Writes blocked by the gate');
 const blockedBy = (id, name, input, why) => [
   { type: 'assistant', message: { id: 'm' + id, content: [{ type: 'tool_use', id, name, input }] } },
@@ -441,6 +512,18 @@ for (let i = 0; i < 5; i++) { launch(`m${i}`, `agentm${i}`); finish(`agentm${i}`
 ok(kept().length === 5 && kept()[4].text.includes('Number 4'), 'state: keeps the last 5');
 bg('session-start', { source: 'clear' });
 ok(kept().length === 0, 'state: a cleared session starts without guidance');
+
+lateFile = lateSession('late-6');
+const addLines = (entries) => fs.appendFileSync(lateFile, entries.map((e) => JSON.stringify(e) + '\n').join(''));
+addLines([...launched('w1', scout), inTurn('w1', 'REPORT BEFORE THE CALL')]);
+latePkt = consult('late6');
+addLines([{ type: 'assistant', message: { id: 'l6', content: [{ type: 'text', text: 'ASKING NOW' }, agentCall('late6')] } }, asTurn('w1', 'REPORT AFTER THE CALL')]);
+bg('pre-read', readBy(latePkt, ADVISOR));
+lateText = fs.readFileSync(latePkt, 'utf8');
+ok(lateText.includes('ASKING NOW') && lateText.split('REPORT BEFORE THE CALL').length === 2 && !lateText.includes('REPORT AFTER THE CALL'), 'read: a subagent report is in the packet only if it arrived before the call');
+latePkt = consult('late6');
+lateText = fs.readFileSync(latePkt, 'utf8');
+ok(lateLog().at(-1).packet_complete && lateText.includes('REPORT BEFORE THE CALL') && !lateText.includes('REPORT AFTER THE CALL'), 'launch: the same holds when the packet is complete at once');
 
 const hooksJson = JSON.parse(fs.readFileSync(path.join(here, '..', 'hooks', 'hooks.json'), 'utf8'));
 const readHook = hooksJson.hooks.PreToolUse.find((h) => h.matcher === 'Read');

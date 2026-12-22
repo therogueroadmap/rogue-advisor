@@ -34,9 +34,11 @@ Some entries that Claude Code writes as the user are not requests. `/advisor`, o
 | `plan` | Requests, the executor's reasoning, every call with its arguments and the trimmed results. In a long session the oldest part is trimmed harder. |
 | `stuck` | Errors grouped by signature, one line per call before the problem, and the detailed history of the attempts. |
 | `pivot` | Same as stuck, plus the executor's initial approach after the last request. |
-| `final` | The executor's last words, the files touched, `git status`, `git diff HEAD`, the content of new untracked files, the last 3 test or lint runs (with their full ending, where failures are) and recent errors. |
+| `final` | The reports of background subagents, the executor's last words, the files touched, `git status`, `git diff HEAD`, the content of new untracked files, the last 3 test or lint runs (with their full ending, where failures are) and recent errors. |
 
 From the second consultation on, every packet also carries the advisor's last 5 answers in this session, as the original advisor would see them: in the walkthrough, where each one arrived, or in a section of their own for `final`. The plugin keeps them in the session state, so a packet built by hand with `condense.mjs` does not have them.
+
+What a background subagent reports back is in every packet, once, labelled with what the subagent was launched for, and never as a user request. `plan` and full mode show it in the walkthrough, where it arrived. `final` has a section for these reports, and so do `stuck` and `pivot` for the ones that came before the problem. The last 5 keep up to 4,000 characters and the older ones 1,000; the rest goes to the full material. In 1,164 real sessions with such reports, 80% of the reports fit whole, and the `final` packet grew by about 2,300 estimated tokens at the median.
 
 `test/sample-output/` has packets generated from a sample session, with `node test/run-tests.mjs --write-samples`.
 
@@ -140,9 +142,9 @@ Checked against the official Claude Code documentation (hooks, plugins, subagent
 - `Stop` blocks finishing with `decision: "block"`, and `SubagentStop` provides `agent_transcript_path`.
 - Plugin options reach the hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`.
 
-Tested: `test/run-tests.mjs` (133 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, earlier guidance and the report. `claude plugin validate` passes. The whole suite passes on Windows with Node.js 24. It leaves the repository untouched; add `--write-samples` to regenerate `test/sample-output/`.
+Tested: `test/run-tests.mjs` (172 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, earlier guidance, the reports of background subagents and the log report. `claude plugin validate` passes. The whole suite passes on Windows with Node.js 24. It leaves the repository untouched; add `--write-samples` to regenerate `test/sample-output/`.
 
-Run in real sessions, on Windows (the last one with Claude Code 2.1.354): the first-write gate, the prompt rewrite, plan and final consultations, the wait for their answers within the turn, packets rebuilt when the advisor opens them, the plan guidance in the final packet, and the log.
+Run in real sessions, on Windows (the last one with Claude Code 2.1.354): the first-write gate, the prompt rewrite, plan and final consultations, the wait for their answers within the turn, packets rebuilt when the advisor opens them, the plan guidance in the final packet, the report of a background subagent in the packet, and the log.
 
 Not verified yet:
 
@@ -157,7 +159,6 @@ Not verified yet:
 ## Differences from the original advisor
 
 - The original also saw the system prompt and tool definitions; this one sees the requests, reasoning, calls and results, plus the code if it opens it.
-- What a background subagent reports back to the executor is not in the packet, only the notice that it finished and what the executor says about it.
 - No advisor-side cache. The packet is what keeps each consultation cheaper.
 - The executor cannot ask it questions in the call, by design: the hook discards that text. To raise a conflict with earlier guidance, the executor states it in its visible response before consulting again, and the packet carries it.
 - The original never forces a consultation. This one can, with `enforce` on.
