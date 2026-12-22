@@ -14,6 +14,10 @@ const MOMENT_ALIASES = {
   final: 'final', done: 'final', finish: 'final', fin: 'final', terminado: 'final',
 };
 
+// How the write gate starts its two refusals. The condenser recognizes them.
+export const GATE_MISSING = 'This is the first write and the advisor has not been consulted yet.';
+export const GATE_RUNNING = 'The advisor is still working and its verdict has not arrived yet.';
+
 export function parseMoment(text) {
   if (!text || typeof text !== 'string') return null;
   const m = text.match(/\b(?:moment|momento)\s*[:=]\s*([a-záéíóúñ]+)/i);
@@ -37,14 +41,18 @@ export function options() {
     return v === undefined || v === '' ? d : v;
   };
   const bool = (v) => !(String(v).toLowerCase() === 'false' || v === '0' || v === false);
+  const disabled = env.ADVISOR_DISABLE === '1';
   const words = parseInt(get('max_words', '100'), 10);
+  const wait = (env.ADVISOR_WAIT_MS || '').trim();
   return {
     model: get('advisor_model', 'opus'),
     mode: get('packet_mode', 'condensed') === 'full' ? 'full' : 'condensed',
-    enforce: bool(get('enforce', 'true')) && env.ADVISOR_DISABLE !== '1',
+    enforce: bool(get('enforce', 'false')) && !disabled,
     scope: get('gate_scope', 'session') === 'prompt' ? 'prompt' : 'session',
-    injectRules: bool(get('inject_rules', 'true')),
+    injectRules: bool(get('inject_rules', 'true')) && !disabled,
     maxWords: Number.isFinite(words) ? Math.min(400, Math.max(40, words)) : 100,
+    // Digits only: anything else, such as "5m", means the default of 5 minutes.
+    answerWaitMs: /^\d+$/.test(wait) ? Number(wait) : 5 * 60 * 1000,
   };
 }
 
@@ -64,9 +72,34 @@ export function statePath(sessionId) {
   return path.join(d, safeId(sessionId) + '.json');
 }
 
+// Hooks run as separate processes and some fire at once: hold this around every
+// read-change-write of the state. It gives up after a while rather than block.
+export function withStateLock(sessionId, fn) {
+  const lock = statePath(sessionId) + '.lock';
+  const sleep = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 4000;
+  let held = false;
+  while (!held && Date.now() < deadline) {
+    try {
+      fs.closeSync(fs.openSync(lock, 'wx'));
+      held = true;
+    } catch {
+      // A lock left behind by a killed hook expires.
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > 3000) fs.rmSync(lock, { force: true }); } catch { /* gone */ }
+      Atomics.wait(sleep, 0, 0, 20);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (held) fs.rmSync(lock, { force: true });
+  }
+}
+
 export function freshState() {
   return {
     consults: 0,
+    lastNumber: 0,    // number of the last consultation launched, answered or not
     lastConsultAt: null,
     wroteEver: false,
     wroteSinceConsult: false,
@@ -75,6 +108,7 @@ export function freshState() {
     pendingMoment: null,
     pending: {},      // tool_use_id -> { id, moment }
     agentUsage: {},   // agent_id -> token usage of the subagent
+    advice: [],       // last answers: { toolUseId, moment, text, at }
   };
 }
 

@@ -1,3 +1,4 @@
 # Keep scripts with LF line endings on every checkout, even with core.autocrlf=true.
 *.mjs text eol=lf
 *.json text eol=lf
+test/sample-output/* text eol=lf

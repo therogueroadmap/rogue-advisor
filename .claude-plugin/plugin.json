@@ -1,8 +1,8 @@
 {
   "name": "rogue-advisor",
   "displayName": "Rogue Advisor",
-  "description": "A replacement for the Claude Code advisor: a read-only reviewer subagent on a stronger model, rules for when to consult it, hooks that enforce the consultation, and a context packet that a script condenses for each moment instead of passing the whole transcript.",
-  "version": "0.1.0",
+  "description": "A replacement for the Claude Code advisor: a read-only reviewer subagent on a stronger model, rules for when to consult it, optional hooks that enforce the consultation, and a context packet that a script condenses for each moment instead of passing the whole transcript.",
+  "version": "0.2.0",
   "author": {
     "name": "José R. Pérez Sandó",
     "email": "contact@therogueroadmap.com"
@@ -29,13 +29,13 @@
     "enforce": {
       "type": "boolean",
       "title": "Enforce the consultation",
-      "description": "When on, the first write without a consultation is blocked and stopping after writes asks for a final review.",
-      "default": true
+      "description": "When on, the first write without a consultation is blocked and stopping after writes asks for a final review. When off, the main model decides when to consult, guided by the rules.",
+      "default": false
     },
     "gate_scope": {
       "type": "string",
       "title": "Write gate scope",
-      "description": "session blocks only the first write of the session. prompt blocks it again after each new message from you.",
+      "description": "Only with the consultation enforced. session blocks only the first write of the session. prompt blocks it again after each new message from you.",
       "options": ["session", "prompt"],
       "default": "session"
     },

@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 
 export function makeFixture(dest) {
   fs.rmSync(dest, { recursive: true, force: true });
@@ -73,7 +74,7 @@ export function makeFixture(dest) {
   return { transcript, repo };
 }
 
-if (process.argv[2]) {
+if (process.argv[2] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const r = makeFixture(path.resolve(process.argv[2]));
   console.log(JSON.stringify(r));
 }

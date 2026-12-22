@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+### Fixed
+- Consultations that Claude Code runs in the background: the verdict, tokens and duration are now recorded when the advisor stops, and the write gate opens only once its answer has arrived.
+- A consultation that ends with no answer no longer counts as a review, in the background or in the foreground. After 2 in a row the plugin stops insisting, and the report counts those writes too. A text that the advisor wrote before a call is not taken for its answer.
+- Hooks that run at the same time no longer overwrite each other's session state, nor make each other fail to save it on Windows.
+- Consultations launched at the same time could get the same number, and then one overwrote the packet of the other.
+- Packets that missed the executor's last words, because Claude Code had not written them to the transcript yet. The packet now ends right before the call to the advisor, and if that response was missing it is rebuilt when the advisor opens it.
+- The advisor did not see its own earlier guidance. Packets now carry its last 5 answers in the session, apart from the user's requests.
+- Messages that the user sends in the middle of a turn were missing from the packets.
+- What background subagents report back to the executor was missing from the packets. Each report now appears once in every moment and mode, labelled as a subagent's. Condensed packets trim long ones, and the full material keeps them whole.
+- `/advisor`, bare local commands such as `/clear`, their output and task notifications no longer count as user requests. Task notifications stay in the walkthrough.
+- A call blocked by the write gate no longer counts as an error, a test run or a touched file.
+- With `gate_scope` set to `prompt`, the report of a background task, the advisor's own included, closed the write gate again as if the user had written.
+- The test suite did not start on Windows, and every run rewrote `test/sample-output/`. The samples are now regenerated only with `--write-samples`.
+- Errors of calls made in parallel were listed under the last of those calls. Each one now goes under the call that failed.
+
+### Changed
+- `enforce` is off by default: the main model decides when to consult, as with the original advisor.
+- `ADVISOR_DISABLE=1` also leaves the rules out.
+- The session now waits for the advisor's answer, for up to 5 minutes, and the executor goes on with it in the same turn. `ADVISOR_WAIT_MS` changes the limit, and `0` turns the wait off. A value that is not a whole number leaves the default.
+
+### Added
+- `packet_complete` in the consultation log.
+- Rules on how to treat the guidance: give it weight, adapt when evidence contradicts it, and consult again instead of switching silently.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

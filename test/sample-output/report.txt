@@ -2,14 +2,14 @@ Log: <tmp>/data/log/consultations.jsonl
 
 Condensed mode
   consultations: 2 (with result: 2)
-  estimated packet: 2095 tokens on average; estimated whole session: 9433
+  estimated packet: 2178 tokens on average; estimated whole session: 9496
   real advisor tokens (whole run): 12600 on average
   average duration: 3600 ms
   verdict ADJUST or CHANGE: 1 of 2 (50%)
   marked by hand as "changed course": 1 of 1 marked (100%)
 
 By moment:
-  plan     1 consultations · packet ≈ 2005 tokens · real ≈ 20200 tokens
-  final    1 consultations · packet ≈ 2185 tokens · real ≈ 5000 tokens
+  plan     1 consultations · packet ≈ 2066 tokens · real ≈ 20200 tokens
+  final    1 consultations · packet ≈ 2290 tokens · real ≈ 5000 tokens
 
 To record whether advice changed course: node report.mjs mark <id> yes|no  (ids from "list")
