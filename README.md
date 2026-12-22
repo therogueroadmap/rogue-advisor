@@ -16,10 +16,10 @@ A replacement for the Claude Code advisor: a reviewer on a stronger model than t
 ## How a consultation works
 
 1. The executor calls the Agent tool with `subagent_type: "rogue-advisor:advisor"` and a prompt that only names the moment, such as `moment: plan`.
-2. The `PreToolUse` hook on Agent reads the transcript (`transcript_path`, which Claude Code passes to every hook), builds the packet and saves it in the session's scratchpad.
+2. The `PreToolUse` hook on Agent reads the transcript (`transcript_path`, which Claude Code passes to every hook), builds the packet with everything before that call and saves it in the session's scratchpad. Claude Code may not have written the response that makes the call yet. In that case this packet is a fallback, and the hook also saves the state of the repository.
 3. The hook replaces the prompt with a fixed one that holds the paths of the packet and of the full material, and sets the configured model. Any question the executor wrote is discarded: the advisor judges the evidence, not the executor's doubt.
-4. The advisor reads the packet, opens what was trimmed only when it needs to, and answers.
-5. The `SubagentStop` and `PostToolUse` hooks log the run's real tokens, its duration and the verdict. When Claude Code runs the advisor in the background, the launch returns with no answer, so the verdict is taken from the advisor's own transcript when it stops. Until then writes stay blocked, and the session can end its turn to wait. A consultation that ends with no answer does not count as one.
+4. The advisor reads the packet, opens what was trimmed only when it needs to, and answers. If the packet was a fallback, a `PreToolUse` hook on that first Read rebuilds it, now with the executor's last words, before the Read goes through.
+5. The `SubagentStop` and `PostToolUse` hooks log the run's real tokens, its duration and the verdict. When Claude Code runs the advisor in the background, the launch returns with no answer, so the verdict is taken from the advisor's own transcript when it stops. Until the first answer arrives, writes stay blocked. The session can end its turn to wait for an answer. A consultation that ends with no answer does not count as one.
 
 When the executor names no moment, the plugin uses the one a hook asked for (plan after a gate block, final after the stop hook) or infers it: no writes yet is plan; 2 or more errors in the last 8 results is stuck; otherwise pivot. Spanish names (`momento: atascado`, `cambio`) are accepted too.
 
@@ -82,9 +82,9 @@ Set `enforce` off, or start Claude Code with `ADVISOR_DISABLE=1`. The subagent s
 
 ## Measuring whether the condensed packet pays off
 
-Each consultation writes two lines to `log/consultations.jsonl` in the plugin's data folder (`~/.claude/plugins/data/<plugin id>/`):
+Each consultation writes two lines, or three if its packet was rebuilt, to `log/consultations.jsonl` in the plugin's data folder (`~/.claude/plugins/data/<plugin id>/`):
 
-- At the start: moment, where the moment came from, mode, packet size, estimated tokens of the packet and of the whole session, number of trims.
+- At the start: moment, where the moment came from, mode, packet size, estimated tokens of the packet and of the whole session, number of trims, and `packet_complete`, which is `false` when the response that made the call was still missing. A rebuilt packet adds a second line with the same id and `packet_complete: true`, and the report uses that one.
 - At the end: verdict, whether it suggested a change of course (ADJUST or CHANGE), the model that ran, duration and the real tokens of the whole advisor run, summed from its own transcript.
 
 The advisor's answer is saved next to the packet, in the session's scratchpad.
@@ -117,14 +117,15 @@ Checked against the official Claude Code documentation (hooks, plugins, subagent
 - `Stop` blocks finishing with `decision: "block"`, and `SubagentStop` provides `agent_transcript_path`.
 - Plugin options reach the hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`.
 
-Tested: `test/run-tests.mjs` (79 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations and the report. `claude plugin validate` passes. The suite does not start on Windows as it is, because it imports the scripts by plain path. With those imports adapted, 78 pass there and one fails: it expects `/` in a path that Windows writes with `\`.
+Tested: `test/run-tests.mjs` (91 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts and the report. `claude plugin validate` passes. The suite does not start on Windows as it is, because it imports the scripts by plain path. With those imports adapted, 90 pass there and one fails: it expects `/` in a path that Windows writes with `\`.
 
-Run in real sessions, on Windows: the first-write gate, the prompt rewrite, plan and final consultations in the background, and the log.
+Run in real sessions, on Windows (the last one with Claude Code 2.1.354): the first-write gate, the prompt rewrite, plan and final consultations in the background, packets rebuilt when the advisor opens them, and the log.
 
 Not verified yet:
 
 - **The JSONL transcript format** is not a public API, so a Claude Code update can change it. The reader follows the shape of API messages (text, thinking, tool_use and tool_result blocks) and skips what it does not recognize. In the real sessions reviewed, thinking blocks came empty: the executor's visible text is all the packet holds of its reasoning.
-- **Transcript lag**: Claude Code writes the transcript asynchronously, so the last part of the current turn can be missing. The hook waits 0.4 seconds before reading it.
+- **Transcript lag**: Claude Code can hold back the response that calls the advisor for as long as the hook on that call runs, so the packet is completed when the advisor opens it. That second hook waits up to 2 seconds. If the response still does not show up, the advisor gets the fallback packet, without the executor's last words, and the log keeps `packet_complete: false`.
+- **The filter of the Read hook** (`Read(//**/consultation-*-packet.md)`) keeps Node from starting on every other Read. It was checked on Windows only. If it did not match on another system, fallback packets would not be rebuilt.
 - **Only in tests, not in a real session**: a write blocked while a consultation is running, the final review that the stop hook asks for, giving up after 2 failed consultations, trimmed packets, and the stuck and pivot moments.
 - **Read permissions**: the packet goes to the session's scratchpad. If your version does not report one, it goes to the plugin's data folder, and the advisor might ask for permission to read it. If so, add the rule `Read(~/.claude/plugins/data/**)`.
 - **State-changing commands**: the list of read-only commands is a heuristic. When in doubt, a command counts as a write.

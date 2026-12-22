@@ -198,28 +198,40 @@ function git(cwd, args, max = 2_000_000) {
   } catch { return null; }
 }
 
-function gitSection(cwd, cutter) {
-  if (!cwd || git(cwd, ['rev-parse', '--is-inside-work-tree']) === null) return null;
-  const out = [];
+// The repository as it is now, untrimmed. It can be saved and rendered later.
+export function gitSnapshot(cwd, moment) {
+  if (!cwd) return null;
+  const branch = (git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']) || '').trim() || null;
+  if (moment !== 'final' || git(cwd, ['rev-parse', '--is-inside-work-tree']) === null) return { branch, changes: null };
   const status = git(cwd, ['status', '--porcelain']) || '';
-  out.push('#### git status --porcelain\n```\n' + (status.trim() || '(no changes)') + '\n```');
   const hasHead = git(cwd, ['rev-parse', '--verify', 'HEAD']) !== null;
   const diff = hasHead ? git(cwd, ['diff', 'HEAD']) : ((git(cwd, ['diff', '--cached']) || '') + (git(cwd, ['diff']) || ''));
-  if (diff && diff.trim()) out.push('#### git diff' + (hasHead ? ' HEAD' : '') + '\n```diff\n' + cutter.cut(diff, 40000, 0.7) + '\n```');
   // New untracked files: their content does not show up in git diff.
-  const untracked = status.split('\n').filter((l) => l.startsWith('?? ')).map((l) => l.slice(3).trim());
-  let budget = 30000;
-  for (const rel of untracked.slice(0, 15)) {
+  const untracked = [];
+  for (const rel of status.split('\n').filter((l) => l.startsWith('?? ')).map((l) => l.slice(3).trim()).slice(0, 15)) {
     const abs = path.join(cwd, rel.replace(/^"|"$/g, ''));
     try {
       const st = fs.statSync(abs);
-      if (!st.isFile() || st.size > 200000) { out.push(`#### New: ${rel} (${st.isFile() ? st.size + ' bytes, not included' : 'folder'})`); continue; }
-      const txt = fs.readFileSync(abs, 'utf8');
-      if (/\u0000/.test(txt)) { out.push(`#### New: ${rel} (binary)`); continue; }
-      const piece = cutter.cut(txt, Math.min(8000, Math.max(800, budget)));
-      budget -= piece.length;
-      out.push(`#### New: ${rel}\n\`\`\`\n${piece}\n\`\`\``);
+      if (!st.isFile() || st.size > 200000) { untracked.push({ rel, note: st.isFile() ? st.size + ' bytes, not included' : 'folder' }); continue; }
+      const text = fs.readFileSync(abs, 'utf8');
+      untracked.push(/\u0000/.test(text) ? { rel, note: 'binary' } : { rel, text });
     } catch { /* ignore */ }
+  }
+  return { branch, changes: { status, hasHead, diff, untracked } };
+}
+
+function gitSection(repo, cutter) {
+  if (!repo || !repo.changes) return null;
+  const { status, hasHead, diff, untracked } = repo.changes;
+  const out = [];
+  out.push('#### git status --porcelain\n```\n' + (status.trim() || '(no changes)') + '\n```');
+  if (diff && diff.trim()) out.push('#### git diff' + (hasHead ? ' HEAD' : '') + '\n```diff\n' + cutter.cut(diff, 40000, 0.7) + '\n```');
+  let budget = 30000;
+  for (const { rel, note, text } of untracked) {
+    if (note) { out.push(`#### New: ${rel} (${note})`); continue; }
+    const piece = cutter.cut(text, Math.min(8000, Math.max(800, budget)));
+    budget -= piece.length;
+    out.push(`#### New: ${rel}\n\`\`\`\n${piece}\n\`\`\``);
   }
   return out.join('\n\n');
 }
@@ -285,7 +297,13 @@ function header(moment, mode, meta) {
   ].filter((l) => l !== null).join('\n');
 }
 
-export function buildPacket({ events, moment = 'plan', mode = 'condensed', cwd = null }) {
+// The events before a call, or null if the transcript does not hold it yet.
+export function eventsBefore(events, toolUseId) {
+  const i = events.findIndex((e) => e.kind === 'tool' && e.id === toolUseId);
+  return i < 0 ? null : events.slice(0, i);
+}
+
+export function buildPacket({ events, moment = 'plan', mode = 'condensed', cwd = null, repo = gitSnapshot(cwd, moment) }) {
   const condensed = mode !== 'full';
   const cutter = new Cutter(condensed);
   const counts = (() => {
@@ -297,14 +315,13 @@ export function buildPacket({ events, moment = 'plan', mode = 'condensed', cwd =
     }
     return `${c.user} user messages, ${c.tool} tool calls, ${c.error} errors`;
   })();
-  const branch = cwd ? (git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']) || '').trim() || null : null;
-  const parts = [header(moment, condensed ? 'condensed' : 'full', { cwd, branch, counts })];
+  const parts = [header(moment, condensed ? 'condensed' : 'full', { cwd, branch: repo && repo.branch, counts })];
 
   if (!condensed) {
     // Full mode: the whole session, untrimmed. Used to compare costs.
     parts.push(userBlock(events));
     parts.push(walkthrough(events, cutter, LIMITS.none));
-    if (moment === 'final') { const g = gitSection(cwd, cutter); if (g) parts.push('## Repository changes\n' + g); }
+    if (moment === 'final') { const g = gitSection(repo, cutter); if (g) parts.push('## Repository changes\n' + g); }
     return finish(parts, cutter);
   }
 
@@ -343,7 +360,7 @@ export function buildPacket({ events, moment = 'plan', mode = 'condensed', cwd =
     }
     if (touched.size) parts.push('## Files touched with edit tools\n' + [...touched].map(([f, c]) => `- ${f} (${c} ${c === 1 ? 'time' : 'times'})`).join('\n') + '\n');
 
-    const g = gitSection(cwd, cutter);
+    const g = gitSection(repo, cutter);
     if (g) parts.push('## Repository changes\n' + g + '\n');
     else {
       const edits = events.filter((e) => e.kind === 'tool' && EDIT_TOOLS.includes(e.name));

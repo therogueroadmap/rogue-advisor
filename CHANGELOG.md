@@ -6,6 +6,10 @@
 - Consultations that Claude Code runs in the background: the verdict, tokens and duration are now recorded when the advisor stops, and the write gate opens only once its answer has arrived.
 - A consultation that ends with no answer no longer counts as a review. After 2 in a row the plugin stops insisting.
 - Hooks that run at the same time no longer overwrite each other's session state.
+- Packets that missed the executor's last words, because Claude Code had not written them to the transcript yet. The packet now ends right before the call to the advisor, and if that response was missing it is rebuilt when the advisor opens it.
+
+### Added
+- `packet_complete` in the consultation log.
 
 ## [0.1.0] - 2026-12-20
 

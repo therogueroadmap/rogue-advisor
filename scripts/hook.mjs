@@ -6,7 +6,7 @@ import {
   readStdinJson, options, loadState, saveState, freshState, appendLog, emit, dataDir,
   isAdvisorType, toolChangesState, parseMoment, withStateLock,
 } from './lib.mjs';
-import { parseTranscript, buildPacket, estimateTokens, fullRenderChars } from './condense.mjs';
+import { parseTranscript, buildPacket, eventsBefore, gitSnapshot, estimateTokens, fullRenderChars } from './condense.mjs';
 
 const AGENT = 'rogue-advisor:advisor';
 
@@ -14,6 +14,8 @@ const AGENT = 'rogue-advisor:advisor';
 const PENDING_MAX_MS = 10 * 60 * 1000;
 // After this many consultations in a row with no answer, stop insisting.
 const MAX_FAILED = 2;
+// How long the advisor's first Read waits for the response that launched it.
+const RESPONSE_WAIT_MS = 2000;
 
 // Accepts the English verdicts and their Spanish equivalents.
 const VERDICTS = { CONTINUE: 'CONTINUE', ADJUST: 'ADJUST', CHANGE: 'CHANGE', SEGUIR: 'CONTINUE', AJUSTAR: 'ADJUST', CAMBIAR: 'CHANGE' };
@@ -42,7 +44,8 @@ try {
     case 'prompt': withStateLock(sid, onPrompt); break;
     case 'gate': withStateLock(sid, onGate); break;
     case 'post-write': withStateLock(sid, onPostWrite); break;
-    case 'pre-agent': await onPreAgent(); break;
+    case 'pre-agent': onPreAgent(); break;
+    case 'pre-read': await onPreRead(); break;
     case 'post-agent': withStateLock(sid, onPostAgent); break;
     case 'subagent-stop': await onSubagentStop(); break;
     case 'stop': withStateLock(sid, onStop); break;
@@ -144,41 +147,44 @@ function packetDir() {
   return base;
 }
 
-async function onPreAgent() {
+function onPreAgent() {
   const ti = input.tool_input || {};
   if (!isAdvisorType(ti.subagent_type)) return;
-  // The transcript is written asynchronously: a short pause helps the current
-  // turn reach the disk.
-  await new Promise((r) => setTimeout(r, 400));
-  const { events, bytes } = parseTranscript(input.transcript_path);
+  const { events: all, bytes } = parseTranscript(input.transcript_path);
+  // Claude Code can hold back the response that made this call for as long as
+  // this hook runs, so waiting here is useless. When it is missing, this packet
+  // is a fallback and onPreRead builds the real one.
+  const before = eventsBefore(all, input.tool_use_id);
+  const events = before || all;
   const st = loadState(sid);
   const moment = parseMoment(ti.prompt) || autoMoment(st, events);
   const cwd = input.cwd || process.env.CLAUDE_PROJECT_DIR || null;
-  const res = buildPacket({ events, moment, mode: opts.mode, cwd });
+  const repo = gitSnapshot(cwd, moment);
 
   const n = (st.consults || 0) + Object.keys(st.pending || {}).length + 1;
   const id = `${String(sid).slice(0, 8)}-${n}-${Date.now().toString(36)}`;
   const dir = packetDir();
+  // The Read hook in hooks.json finds packets by this name.
   const packetFile = path.join(dir, `consultation-${n}-${moment}-packet.md`);
   const fullFile = path.join(dir, `consultation-${n}-${moment}-full.md`);
-  fs.writeFileSync(packetFile, res.packet);
-  fs.writeFileSync(fullFile, res.full);
+  const repoFile = path.join(dir, `consultation-${n}-${moment}-repo.json`);
 
-  const fullChars = opts.mode === 'full' ? res.packet.length : fullRenderChars(events);
-  appendLog({
+  const entry = {
     type: 'consultation', id, ts: new Date().toISOString(), session: sid, cwd, moment,
     moment_source: parseMoment(ti.prompt) ? 'executor' : (st.pendingMoment ? 'hook' : 'automatic'),
-    mode: opts.mode, model_requested: opts.model,
-    packet_chars: res.packet.length, packet_tokens_est: estimateTokens(res.packet.length),
-    session_full_chars: fullChars, session_full_tokens_est: estimateTokens(fullChars),
-    transcript_bytes: bytes, trimmed_sections: res.trimmed, packet_file: packetFile,
-  });
+    mode: opts.mode, model_requested: opts.model, packet_file: packetFile,
+  };
+  writePacket({ entry, fullFile, events, repo, bytes, complete: !!before });
+  if (!before) fs.writeFileSync(repoFile, JSON.stringify(repo));
 
   // Loaded again: other hooks may have changed the state meanwhile.
   withStateLock(sid, () => {
     const now = loadState(sid);
     now.pending = now.pending || {};
-    now.pending[input.tool_use_id || id] = { id, moment, dir, n, startedAt: Date.now() };
+    now.pending[input.tool_use_id || id] = {
+      id, moment, dir, n, startedAt: Date.now(),
+      ...(before ? {} : { rebuild: { entry, fullFile, repoFile } }),
+    };
     saveState(sid, now);
   });
 
@@ -203,6 +209,67 @@ async function onPreAgent() {
       updatedInput: updated,
     },
   });
+}
+
+// Writes the packet and its full material, and logs its size. A second line with
+// the same id replaces the first one in the report.
+function writePacket({ entry, fullFile, events, repo, bytes, complete }) {
+  const { moment, mode, cwd } = entry;
+  const res = buildPacket({ events, moment, mode, cwd, repo });
+  for (const [file, text] of [[fullFile, res.full], [entry.packet_file, res.packet]]) {
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, file);
+  }
+  const fullChars = mode === 'full' ? res.packet.length : fullRenderChars(events);
+  appendLog({
+    ...entry,
+    packet_chars: res.packet.length, packet_tokens_est: estimateTokens(res.packet.length),
+    session_full_chars: fullChars, session_full_tokens_est: estimateTokens(fullChars),
+    transcript_bytes: bytes, trimmed_sections: res.trimmed, packet_complete: complete,
+  });
+}
+
+// The advisor opens its packet. By now Claude Code has written the response that
+// launched it, so the packet is rebuilt with it before the Read goes through.
+async function onPreRead() {
+  if (!isAdvisorType(input.agent_type)) return;
+  const wanted = path.resolve((input.tool_input && input.tool_input.file_path) || '');
+  const found = Object.entries(loadState(sid).pending || {})
+    .find(([, p]) => p.rebuild && path.relative(p.rebuild.entry.packet_file, wanted) === '');
+  if (!found) return;
+  const [toolUseId, { rebuild }] = found;
+
+  const deadline = Date.now() + RESPONSE_WAIT_MS;
+  let size = -1, before = null, bytes = 0;
+  for (;;) {
+    let now = -1;
+    try { now = fs.statSync(input.transcript_path).size; } catch { /* not there */ }
+    if (now !== size) {
+      size = now;
+      const read = parseTranscript(input.transcript_path);
+      bytes = read.bytes;
+      before = eventsBefore(read.events, toolUseId);
+    }
+    if (before || Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+
+  try {
+    // Without the response the first packet stays as it was.
+    if (before) {
+      const repo = JSON.parse(fs.readFileSync(rebuild.repoFile, 'utf8'));
+      writePacket({ entry: rebuild.entry, fullFile: rebuild.fullFile, events: before, repo, bytes, complete: true });
+    }
+  } finally {
+    fs.rmSync(rebuild.repoFile, { force: true });
+    withStateLock(sid, () => {
+      const st = loadState(sid);
+      if (!st.pending[toolUseId]) return;
+      delete st.pending[toolUseId].rebuild;
+      saveState(sid, st);
+    });
+  }
 }
 
 function sumUsage(file) {

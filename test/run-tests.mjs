@@ -237,6 +237,65 @@ for (let i = 0; i < 25; i++) {
 }
 ok(clean === 25, `state: simultaneous hooks do not overwrite each other (${clean} of 25)`);
 
+console.log('Response still missing from the transcript');
+const lateLog = () => fs.readFileSync(path.join(bgData, 'log', 'consultations.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.type === 'consultation' && l.session === bgBase.session_id);
+const jsonl = (id, blocks) => blocks.map((b) => JSON.stringify({ type: 'assistant', message: { id, role: 'assistant', content: [b] } }) + '\n').join('');
+const agentCall = (id) => ({ type: 'tool_use', id, name: 'Agent', input: advisorInput });
+function lateSession(name) {
+  bgBase.session_id = name;
+  bgBase.transcript_path = path.join(tmp, name + '.jsonl');
+  fs.copyFileSync(transcript, bgBase.transcript_path);
+  return bgBase.transcript_path;
+}
+const consult = (id, prompt = 'moment: final') => bg('pre-agent', { tool_name: 'Agent', tool_use_id: id, tool_input: { ...advisorInput, prompt } })
+  .hookSpecificOutput.updatedInput.prompt.match(/Condensed packet: (.+)/)[1];
+const readBy = (file, agent) => ({ tool_name: 'Read', tool_use_id: 'r1', tool_input: { file_path: file }, ...(agent ? { agent_id: 'adv', agent_type: agent } : {}) });
+const ADVISOR = 'rogue-advisor:advisor';
+
+let lateFile = lateSession('late-1');
+let latePkt = consult('late1');
+ok(!lateLog().at(-1).packet_complete, 'launch: logs that the current response was missing');
+fs.appendFileSync(lateFile, jsonl('l1', [{ type: 'text', text: 'LAST WORDS before consulting.' }, agentCall('late1')])
+  + jsonl('l2', [{ type: 'text', text: 'LATER TEXT: the consultation is running.' }]));
+fs.writeFileSync(path.join(repo, 'later.txt'), 'WRITTEN AFTER THE LAUNCH');
+const stalePkt = fs.readFileSync(latePkt, 'utf8');
+bg('pre-read', readBy(latePkt));
+bg('pre-read', readBy(latePkt, 'Explore'));
+ok(fs.readFileSync(latePkt, 'utf8') === stalePkt, 'read: only the advisor triggers the rebuild');
+ok(bg('pre-read', readBy(latePkt, ADVISOR)) === null, 'read: leaves the permission decision alone');
+let lateText = fs.readFileSync(latePkt, 'utf8');
+ok(/What the executor said last\n[^#]*\[Executor\] LAST WORDS/.test(lateText), 'read: the packet gains the executor last words');
+ok(!lateText.includes('LATER TEXT'), 'read: leaves out what came after the call');
+ok(lateText.includes('New: src/price.test.ts') && !lateText.includes('WRITTEN AFTER'), 'read: keeps the repository as it was at the call');
+ok(lateLog().at(-1).packet_complete && lateLog().at(-1).id === lateLog()[0].id && lateLog().at(-1).packet_chars === lateText.length, 'read: logs the final packet under the same id');
+fs.rmSync(path.join(repo, 'later.txt'));
+
+lateFile = lateSession('late-2');
+latePkt = consult('late2', 'moment: plan');
+await Promise.all([
+  bgAsync('pre-read', readBy(latePkt, ADVISOR)),
+  new Promise((r) => setTimeout(r, 600)).then(() => fs.appendFileSync(lateFile, jsonl('l3', [{ type: 'text', text: 'ARRIVED DURING THE WAIT' }, agentCall('late2')]))),
+]);
+ok(fs.readFileSync(latePkt, 'utf8').includes('ARRIVED DURING THE WAIT'), 'read: waits for the response to reach the disk');
+
+lateSession('late-3');
+latePkt = consult('late3');
+const fallback = fs.readFileSync(latePkt, 'utf8');
+bg('pre-read', readBy(latePkt, ADVISOR));
+ok(fs.readFileSync(latePkt, 'utf8') === fallback && !lateLog().at(-1).packet_complete, 'read: keeps the first packet when the response never arrives');
+const again = Date.now();
+bg('pre-read', readBy(latePkt, ADVISOR));
+ok(Date.now() - again < 1500, 'read: waits only once per consultation');
+
+lateFile = lateSession('late-4');
+fs.appendFileSync(lateFile, jsonl('l4', [{ type: 'text', text: 'ALREADY WRITTEN' }, agentCall('late4')]));
+latePkt = consult('late4');
+ok(fs.readFileSync(latePkt, 'utf8').includes('ALREADY WRITTEN') && lateLog().at(-1).packet_complete, 'launch: the packet is complete when the response is already there');
+
+const hooksJson = JSON.parse(fs.readFileSync(path.join(here, '..', 'hooks', 'hooks.json'), 'utf8'));
+const readHook = hooksJson.hooks.PreToolUse.find((h) => h.matcher === 'Read');
+ok(readHook && readHook.hooks[0].args[1] === 'pre-read' && readHook.hooks[0].if === 'Read(//**/consultation-*-packet.md)' && /consultation-.+-packet\.md$/.test(latePkt), 'the Read hook runs only for packets');
+
 // Sample copies of the packets, to review by hand.
 const sample = path.join(here, 'sample-output');
 fs.rmSync(sample, { recursive: true, force: true });
