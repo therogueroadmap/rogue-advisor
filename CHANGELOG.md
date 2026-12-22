@@ -2,12 +2,13 @@
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-21
+## [0.2.0] - 2026-12-22
 
 ### Fixed
 - Consultations that Claude Code runs in the background: the verdict, tokens and duration are now recorded when the advisor stops, and the write gate opens only once its answer has arrived.
-- A consultation that ends with no answer no longer counts as a review. After 2 in a row the plugin stops insisting.
-- Hooks that run at the same time no longer overwrite each other's session state.
+- A consultation that ends with no answer no longer counts as a review, in the background or in the foreground. After 2 in a row the plugin stops insisting, and the report counts those writes too. A text that the advisor wrote before a call is not taken for its answer.
+- Hooks that run at the same time no longer overwrite each other's session state, nor make each other fail to save it on Windows.
+- Consultations launched at the same time could get the same number, and then one overwrote the packet of the other.
 - Packets that missed the executor's last words, because Claude Code had not written them to the transcript yet. The packet now ends right before the call to the advisor, and if that response was missing it is rebuilt when the advisor opens it.
 - The advisor did not see its own earlier guidance. Packets now carry its last 5 answers in the session, apart from the user's requests.
 - Messages that the user sends in the middle of a turn were missing from the packets.
@@ -21,7 +22,7 @@
 ### Changed
 - `enforce` is off by default: the main model decides when to consult, as with the original advisor.
 - `ADVISOR_DISABLE=1` also leaves the rules out.
-- The session now waits for the advisor's answer, for up to 5 minutes, and the executor goes on with it in the same turn. `ADVISOR_WAIT_MS` changes the limit, and `0` turns the wait off.
+- The session now waits for the advisor's answer, for up to 5 minutes, and the executor goes on with it in the same turn. `ADVISOR_WAIT_MS` changes the limit, and `0` turns the wait off. A value that is not a whole number leaves the default.
 
 ### Added
 - `packet_complete` in the consultation log.

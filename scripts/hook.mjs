@@ -16,9 +16,8 @@ const PENDING_MAX_MS = 10 * 60 * 1000;
 const MAX_FAILED = 2;
 // How long the advisor's first Read waits for the response that launched it.
 const RESPONSE_WAIT_MS = 2000;
-// How long the executor waits for an answer. After that the consultation goes on
-// in the background. The hook timeout in hooks.json must be longer.
-const ANSWER_WAIT_MS = Number(process.env.ADVISOR_WAIT_MS ?? 5 * 60 * 1000);
+// How long a stopped advisor's transcript is given to show its answer.
+const TRANSCRIPT_WAIT_MS = 1000;
 // How many of its earlier answers the advisor sees.
 const MAX_ADVICE = 5;
 
@@ -57,7 +56,7 @@ try {
     case 'post-write': withStateLock(sid, onPostWrite); break;
     case 'pre-agent': onPreAgent(); break;
     case 'pre-read': await onPreRead(); break;
-    case 'post-agent': withStateLock(sid, onPostAgent); await waitForAnswer(); break;
+    case 'post-agent': if (withStateLock(sid, onPostAgent)) await waitForAnswer(); break;
     case 'subagent-stop': await onSubagentStop(); break;
     case 'stop': withStateLock(sid, onStop); break;
     default: break;
@@ -160,6 +159,16 @@ function packetDir() {
   return base;
 }
 
+// Each launch takes its own number, even if an earlier one failed or is still
+// running: the packet is named after it. The count covers states saved by 0.1.0.
+function reserveNumber() {
+  const st = loadState(sid);
+  const n = Math.max(st.lastNumber, (st.consults || 0) + Object.keys(st.pending || {}).length) + 1;
+  st.lastNumber = n;
+  saveState(sid, st);
+  return { st, n };
+}
+
 function onPreAgent() {
   const ti = input.tool_input || {};
   if (!isAdvisorType(ti.subagent_type)) return;
@@ -169,12 +178,11 @@ function onPreAgent() {
   // is a fallback and onPreRead builds the real one.
   const before = eventsBefore(all, input.tool_use_id);
   const events = before || all;
-  const st = loadState(sid);
+  const { st, n } = withStateLock(sid, reserveNumber);
   const moment = parseMoment(ti.prompt) || autoMoment(st, events);
   const cwd = input.cwd || process.env.CLAUDE_PROJECT_DIR || null;
   const repo = gitSnapshot(cwd, moment);
 
-  const n = (st.consults || 0) + Object.keys(st.pending || {}).length + 1;
   const id = `${String(sid).slice(0, 8)}-${n}-${Date.now().toString(36)}`;
   const dir = packetDir();
   // The Read hook in hooks.json finds packets by this name.
@@ -248,7 +256,7 @@ function writePacket({ entry, fullFile, events, repo, bytes, complete }) {
 async function onPreRead() {
   if (!isAdvisorType(input.agent_type)) return;
   const wanted = path.resolve((input.tool_input && input.tool_input.file_path) || '');
-  const found = Object.entries(loadState(sid).pending || {})
+  const found = Object.entries(withStateLock(sid, () => loadState(sid)).pending || {})
     .find(([, p]) => p.rebuild && path.relative(p.rebuild.entry.packet_file, wanted) === '');
   if (!found) return;
   const [toolUseId, { rebuild }] = found;
@@ -311,35 +319,49 @@ function running(st) {
 }
 
 // The advisor's answer as recorded in its own transcript: the SubagentHandback
-// report, or its last text when it did not use that tool.
+// report, or its last text when it did not use that tool. A text that leads to a
+// call is not an answer: those are returned apart, in `passing`.
 function readAdvice(file) {
   let raw;
-  try { raw = fs.readFileSync(file, 'utf8'); } catch { return { advice: '', toolUses: null, last: null }; }
+  try { raw = fs.readFileSync(file, 'utf8'); } catch { return { advice: '', passing: [], toolUses: null, last: null }; }
   let handback = '', text = '', toolUses = 0, last = null;
+  const passing = [];
   for (const line of raw.split('\n')) {
     let o; try { o = JSON.parse(line); } catch { continue; }
     const m = o.message;
     if (o.type !== 'assistant' || !m) continue;
     if (m.usage) last = m.usage;
     for (const b of Array.isArray(m.content) ? m.content : []) {
-      if (b.type === 'text' && b.text) text = b.text;
+      if (b.type === 'text' && b.text) {
+        // The call that follows may not be written yet, but the reason to stop is.
+        if (m.stop_reason === 'tool_use') passing.push(b.text.trim());
+        else text = b.text;
+      }
       if (b.type !== 'tool_use') continue;
+      if (text) passing.push(text.trim());
+      text = '';
       if (b.name === 'SubagentHandback') handback = (b.input && b.input.message) || '';
       else toolUses++;
     }
   }
-  return { advice: handback || text, toolUses, last };
+  return { advice: (handback || text).trim(), passing, toolUses, last };
 }
 
 async function onSubagentStop() {
   if (!isAdvisorType(input.agent_type)) return;
   const file = input.agent_transcript_path;
   if (!file) return;
+  // The transcript is written asynchronously.
+  const deadline = Date.now() + TRANSCRIPT_WAIT_MS;
   let answer = readAdvice(file);
-  if (!answer.advice) {
-    // The transcript is written asynchronously.
-    await new Promise((r) => setTimeout(r, 400));
+  while (!answer.advice && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
     answer = readAdvice(file);
+  }
+  if (!answer.advice) {
+    // Of an advisor that was cut off, this can also be a text that led to a call.
+    const said = (input.last_assistant_message || '').trim();
+    if (!answer.passing.includes(said)) answer.advice = said;
   }
   const usage = sumUsage(file);
   withStateLock(sid, () => storeRun(answer, usage));
@@ -350,7 +372,7 @@ function storeRun(answer, usage) {
   const found = Object.entries(st.pending || {}).find(([, p]) => p.agentId === input.agent_id);
   const last = answer.last;
   const done = {
-    advice: answer.advice || input.last_assistant_message || '',
+    advice: answer.advice,
     usage,
     toolUses: answer.toolUses,
     finalRequestTokens: last
@@ -380,14 +402,18 @@ function finishBackground(st, pend, done, toolUseId) {
     toolUses: done.toolUses,
     finalRequestTokens: done.finalRequestTokens,
   }, toolUseId);
-  // Without an answer there was no review: the gate stays closed. The count
-  // survives new prompts, which the hand-back itself triggers.
-  if (!done.advice) {
+  settle(st, done.advice, (st.writeSeq || 0) !== pend.writeSeq);
+}
+
+// Without an answer there was no review: the gate stays closed. The count
+// survives new prompts, which the hand-back itself triggers.
+function settle(st, advice, wroteMeanwhile) {
+  if (!advice) {
     st.failedConsults = (st.failedConsults || 0) + 1;
     return;
   }
   markConsulted(st);
-  st.wroteSinceConsult = (st.writeSeq || 0) !== pend.writeSeq;
+  st.wroteSinceConsult = wroteMeanwhile;
 }
 
 function record(st, pend, run, toolUseId) {
@@ -395,7 +421,7 @@ function record(st, pend, run, toolUseId) {
   const verdict = vm ? VERDICTS[vm[1].toUpperCase()] : null;
 
   let adviceFile = null;
-  if (pend && run.advice) {
+  if (pend && pend.dir && run.advice) {
     adviceFile = path.join(pend.dir, `consultation-${pend.n}-${pend.moment}-answer.md`);
     try { fs.writeFileSync(adviceFile, run.advice); } catch { adviceFile = null; }
   }
@@ -406,7 +432,7 @@ function record(st, pend, run, toolUseId) {
   }
 
   appendLog({
-    type: 'result', id: pend ? pend.id : null, ts: new Date().toISOString(), session: sid,
+    type: 'result', id: (pend && pend.id) || null, ts: new Date().toISOString(), session: sid,
     moment: pend ? pend.moment : null, verdict,
     changed_course_suggested: verdict ? verdict !== 'CONTINUE' : null,
     resolved_model: run.resolvedModel || null, duration_ms: run.durationMs ?? null,
@@ -424,15 +450,24 @@ function markConsulted(st) {
   st.gateBlocks = 0;
 }
 
+// Returns true when the answer of a background launch is worth waiting for.
 function onPostAgent() {
   const ti = input.tool_input || {};
-  if (!isAdvisorType(ti.subagent_type)) return;
+  if (!isAdvisorType(ti.subagent_type)) return false;
   const st = loadState(sid);
   const tr = input.tool_response || {};
-  const pend = (st.pending || {})[input.tool_use_id] || null;
+  let pend = (st.pending || {})[input.tool_use_id] || null;
 
   // A background launch carries no answer: SubagentStop brings it later.
-  if (pend && tr.agentId && (tr.isAsync || tr.status === 'async_launched')) {
+  if (tr.isAsync || tr.status === 'async_launched') {
+    if (!tr.agentId) {
+      // Nothing can tie an answer to this launch, so it is neither a review nor a failure.
+      delete st.pending[input.tool_use_id];
+      saveState(sid, st);
+      return false;
+    }
+    // The hook on the call failed, so there is no packet, but the answer still counts.
+    if (!pend) pend = st.pending[input.tool_use_id] = { moment: parseMoment(ti.prompt), startedAt: Date.now() };
     Object.assign(pend, { agentId: tr.agentId, resolvedModel: tr.resolvedModel || null, writeSeq: st.writeSeq || 0 });
     const done = st.agentDone && st.agentDone[tr.agentId];
     if (done) {
@@ -442,13 +477,15 @@ function onPostAgent() {
       finishBackground(st, pend, done, input.tool_use_id);
     }
     saveState(sid, st);
-    return;
+    return true;
   }
   if (pend) delete st.pending[input.tool_use_id];
 
-  const advice = Array.isArray(tr.content)
+  const returned = Array.isArray(tr.content)
     ? tr.content.map((b) => (b && b.text) || '').join('\n')
     : (typeof tr === 'string' ? tr : '');
+  const done = tr.agentId && st.agentDone ? st.agentDone[tr.agentId] : null;
+  const advice = returned.trim() || (done ? done.advice : '');
 
   let usage = tr.agentId && st.agentUsage ? st.agentUsage[tr.agentId] : null;
   if (!usage && tr.agentId && input.transcript_path) {
@@ -461,19 +498,19 @@ function onPostAgent() {
     advice, usage, resolvedModel: tr.resolvedModel, durationMs: tr.totalDurationMs,
     toolUses: tr.totalToolUseCount, finalRequestTokens: tr.totalTokens,
   }, input.tool_use_id);
-  markConsulted(st);
-  st.wroteSinceConsult = false;
+  settle(st, advice, false);
   saveState(sid, st);
+  return false;
 }
 
 // Claude Code launches the advisor in the background. The session cannot go on
 // until this hook ends, so waiting here gives the executor the answer in the same
 // turn, as the original advisor does.
+// After the limit the consultation goes on in the background. The hook timeout in
+// hooks.json must be longer than the default limit.
 async function waitForAnswer() {
-  if (!isAdvisorType((input.tool_input || {}).subagent_type)) return;
-  if ((input.tool_response || {}).status !== 'async_launched') return;
   const id = input.tool_use_id;
-  const deadline = Date.now() + ANSWER_WAIT_MS;
+  const deadline = Date.now() + opts.answerWaitMs;
   for (;;) {
     // Under the lock: a read during a write would look like an empty state.
     const st = withStateLock(sid, () => loadState(sid));

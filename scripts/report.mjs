@@ -117,5 +117,5 @@ for (const [m, rs] of Object.entries(byMoment)) {
   console.log(`  ${m.padEnd(6)} ${String(rs.length).padStart(3)} consultations · packet ≈ ${avg(rs.map((r) => r.packet_tokens_est))} tokens · real ≈ ${avg(rs.map(realTokens)) ?? '—'} tokens`);
 }
 const bypass = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.includes('"gate_bypass"')).length : 0;
-if (bypass) console.log(`\nWrites let through without a consultation after 3 blocks: ${bypass}`);
+if (bypass) console.log(`\nWrites let through without a consultation, after 3 blocks or 2 consultations in a row with no answer: ${bypass}`);
 console.log(`\nTo record whether advice changed course: node ${path.basename(process.argv[1])} mark <id> yes|no  (ids from "list")`);

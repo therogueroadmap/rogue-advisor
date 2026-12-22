@@ -19,7 +19,7 @@ A replacement for the Claude Code advisor: a reviewer on a stronger model than t
 2. The `PreToolUse` hook on Agent reads the transcript (`transcript_path`, which Claude Code passes to every hook), builds the packet with everything before that call and saves it in the session's scratchpad. Claude Code may not have written the response that makes the call yet. In that case this packet is a fallback, and the hook also saves the state of the repository.
 3. The hook replaces the prompt with a fixed one that holds the paths of the packet and of the full material, and sets the configured model. Any question the executor wrote is discarded: the advisor judges the evidence, not the executor's doubt.
 4. The advisor reads the packet, opens what was trimmed only when it needs to, and answers. If the packet was a fallback, a `PreToolUse` hook on that first Read rebuilds it, now with the executor's last words, before the Read goes through.
-5. The `SubagentStop` and `PostToolUse` hooks log the run's real tokens, its duration and the verdict. When Claude Code runs the advisor in the background, the launch returns with no answer, so the verdict is taken from the advisor's own transcript when it stops. The `PostToolUse` hook holds the session until then, for up to 5 minutes, so the executor gets the guidance in the same turn, as with the original advisor. Past that limit the consultation goes on in the background and its answer arrives later. With the write gate on, writes stay blocked until the first answer arrives. A consultation that ends with no answer does not count as one.
+5. The `SubagentStop` and `PostToolUse` hooks log the run's real tokens, its duration and the verdict. When Claude Code runs the advisor in the background, the launch returns with no answer, so the verdict is taken from the advisor's own transcript when it stops. The `PostToolUse` hook holds the session until then, for up to 5 minutes, so the executor gets the guidance in the same turn, as with the original advisor. Past that limit the consultation goes on in the background and its answer arrives later. With the write gate on, writes stay blocked until the first answer arrives. A consultation that ends with no answer does not count as one, and neither does a text that the advisor wrote on its way to a call, such as "I'll read the packet".
 
 When the executor names no moment, the plugin uses the one a hook asked for (plan after a gate block, final after the stop hook) or infers it: no writes yet is plan; 2 or more errors in the last 8 results is stuck; otherwise pivot. Spanish names (`momento: atascado`, `cambio`) are accepted too.
 
@@ -51,7 +51,14 @@ The scripts are JavaScript modules (`.mjs`) with no dependencies, so they run th
 
 ## Install
 
-The plugin is not in the [The Rogue Roadmap catalog](https://github.com/therogueroadmap/marketplace) yet. To try it from a clone, for one session:
+From [The Rogue Roadmap catalog](https://github.com/therogueroadmap/marketplace):
+
+```text
+/plugin marketplace add therogueroadmap/marketplace
+/plugin install rogue-advisor@therogueroadmap
+```
+
+To try it from a clone, for one session:
 
 ```text
 claude --plugin-dir /path/to/rogue-advisor
@@ -92,7 +99,7 @@ Injection at session start works with no setup. If you prefer the rules in sight
 
 Start Claude Code with `ADVISOR_DISABLE=1`: no rules are injected and nothing is enforced. The subagent stays available for manual consultations.
 
-To keep the consultations but not hold the session, start Claude Code with `ADVISOR_WAIT_MS=0`. Any other value is the limit of the wait in milliseconds; the hook itself is cut off at 330 seconds.
+To keep the consultations but not hold the session, start Claude Code with `ADVISOR_WAIT_MS=0`. Any other whole number is the limit of the wait in milliseconds, and anything else, such as `5m`, leaves the default of 5 minutes. The hook itself is cut off at 330 seconds.
 
 ## Measuring whether the condensed packet pays off
 
@@ -142,7 +149,7 @@ Checked against the official Claude Code documentation (hooks, plugins, subagent
 - `Stop` blocks finishing with `decision: "block"`, and `SubagentStop` provides `agent_transcript_path`.
 - Plugin options reach the hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`.
 
-Tested: `test/run-tests.mjs` (172 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, earlier guidance, the reports of background subagents and the log report. `claude plugin validate` passes. The whole suite passes on Windows with Node.js 24. It leaves the repository untouched; add `--write-samples` to regenerate `test/sample-output/`.
+Tested: `test/run-tests.mjs` (192 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, answers that are late, cut off or missing, earlier guidance, the reports of background subagents and the log report. `claude plugin validate` passes. The whole suite passes on Windows with Node.js 24. It leaves the repository untouched; add `--write-samples` to regenerate `test/sample-output/`.
 
 Run in real sessions, on Windows (the last one with Claude Code 2.1.354): the first-write gate, the prompt rewrite, plan and final consultations, the wait for their answers within the turn, packets rebuilt when the advisor opens them, the plan guidance in the final packet, the report of a background subagent in the packet, and the log.
 

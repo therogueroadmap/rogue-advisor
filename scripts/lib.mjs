@@ -43,6 +43,7 @@ export function options() {
   const bool = (v) => !(String(v).toLowerCase() === 'false' || v === '0' || v === false);
   const disabled = env.ADVISOR_DISABLE === '1';
   const words = parseInt(get('max_words', '100'), 10);
+  const wait = (env.ADVISOR_WAIT_MS || '').trim();
   return {
     model: get('advisor_model', 'opus'),
     mode: get('packet_mode', 'condensed') === 'full' ? 'full' : 'condensed',
@@ -50,6 +51,8 @@ export function options() {
     scope: get('gate_scope', 'session') === 'prompt' ? 'prompt' : 'session',
     injectRules: bool(get('inject_rules', 'true')) && !disabled,
     maxWords: Number.isFinite(words) ? Math.min(400, Math.max(40, words)) : 100,
+    // Digits only: anything else, such as "5m", means the default of 5 minutes.
+    answerWaitMs: /^\d+$/.test(wait) ? Number(wait) : 5 * 60 * 1000,
   };
 }
 
@@ -96,6 +99,7 @@ export function withStateLock(sessionId, fn) {
 export function freshState() {
   return {
     consults: 0,
+    lastNumber: 0,    // number of the last consultation launched, answered or not
     lastConsultAt: null,
     wroteEver: false,
     wroteSinceConsult: false,

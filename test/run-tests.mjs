@@ -12,7 +12,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const scripts = path.join(here, '..', 'scripts');
 const load = (name) => import(pathToFileURL(path.join(scripts, name)).href);
 const { parseTranscript, buildPacket, withAdvice } = await load('condense.mjs');
-const { isStateChangingCommand, parseMoment, GATE_MISSING, GATE_RUNNING } = await load('lib.mjs');
+const { isStateChangingCommand, options, parseMoment, GATE_MISSING, GATE_RUNNING } = await load('lib.mjs');
 
 let pass = 0, fail = 0;
 function ok(cond, name) {
@@ -391,18 +391,21 @@ const bgAsync = (ev, extra) => new Promise((done) => {
   c.stdin.end(JSON.stringify({ ...bgBase, ...extra }));
 });
 let clean = 0;
-for (let i = 0; i < 25; i++) {
-  bgBase.session_id = `bg-race-${i}`;
-  launch('race', `agentrace${i}`);
+// Each round has its own session, so 5 go at a time.
+const race = async (i) => {
+  const own = { session_id: `bg-race-${i}`, scratchpad_dir: path.join(scratch, `race-${i}`), tool_name: 'Agent', tool_use_id: 'race', tool_input: advisorInput };
+  await bgAsync('pre-agent', own);
+  await bgAsync('post-agent', { ...own, tool_response: { isAsync: true, status: 'async_launched', agentId: `agentrace${i}` } });
   const file = path.join(subDir, `agent-agentrace${i}.jsonl`);
   fs.writeFileSync(file, JSON.stringify({ type: 'assistant', message: { id: 'r', content: handback('VERDICT: CONTINUE') } }));
   await Promise.all([
-    bgAsync('subagent-stop', { agent_id: `agentrace${i}`, agent_type: 'rogue-advisor:advisor', agent_transcript_path: file }),
-    bgAsync('prompt', {}),
+    bgAsync('subagent-stop', { session_id: own.session_id, agent_id: `agentrace${i}`, agent_type: 'rogue-advisor:advisor', agent_transcript_path: file }),
+    bgAsync('prompt', { session_id: own.session_id }),
   ]);
   const st = JSON.parse(fs.readFileSync(path.join(bgData, 'state', `bg-race-${i}.json`), 'utf8'));
   if (st.consults === 1 && Object.keys(st.pending).length === 0) clean++;
-}
+};
+for (let i = 0; i < 25; i += 5) await Promise.all([0, 1, 2, 3, 4].map((k) => race(i + k)));
 ok(clean === 25, `state: simultaneous hooks do not overwrite each other (${clean} of 25)`);
 
 bgBase.session_id = 'bg-scope';
@@ -524,6 +527,157 @@ ok(lateText.includes('ASKING NOW') && lateText.split('REPORT BEFORE THE CALL').l
 latePkt = consult('late6');
 lateText = fs.readFileSync(latePkt, 'utf8');
 ok(lateLog().at(-1).packet_complete && lateText.includes('REPORT BEFORE THE CALL') && !lateText.includes('REPORT AFTER THE CALL'), 'launch: the same holds when the packet is complete at once');
+
+console.log('Answers that are late, cut off or missing');
+// Every case has its own session, so they run at the same time.
+const edgeData = path.join(tmp, 'edge-data');
+const edgeState = (sid) => path.join(edgeData, 'state', sid + '.json');
+const stateOf = (sid) => JSON.parse(fs.readFileSync(edgeState(sid), 'utf8'));
+fs.mkdirSync(path.dirname(edgeState('x')), { recursive: true });
+const edge = (sid, ev, extra = {}, more = {}) => new Promise((done) => {
+  const c = spawn(process.execPath, [path.join(scripts, 'hook.mjs'), ev], { env: { ...env, CLAUDE_PLUGIN_DATA: edgeData, ADVISOR_WAIT_MS: '0', ...more }, stdio: ['pipe', 'pipe', 'inherit'] });
+  let out = '';
+  c.stdout.on('data', (d) => { out += d; });
+  c.on('close', () => done(out ? JSON.parse(out) : null));
+  c.stdin.end(JSON.stringify({ ...base, session_id: sid, scratchpad_dir: path.join(scratch, sid), ...extra }));
+});
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+const agentUse = (id) => ({ tool_name: 'Agent', tool_use_id: id, tool_input: advisorInput });
+const inBackground = (agentId) => ({ tool_response: { isAsync: true, status: 'async_launched', agentId } });
+const inForeground = (agentId, text) => ({ tool_response: { status: 'completed', agentId, content: [{ type: 'text', text }] } });
+const packetOf = (o) => o.hookSpecificOutput.updatedInput.prompt.match(/Condensed packet: (.+)/)[1];
+const agentLine = (block, stop) => JSON.stringify({ type: 'assistant', message: { id: 'e', content: [block], ...(stop ? { stop_reason: stop } : {}) } }) + '\n';
+const INTRO = "I'll read the packet.";
+const intro = agentLine({ type: 'text', text: INTRO }) + agentLine({ type: 'tool_use', id: 'r', name: 'Read', input: {} });
+const REAL = 'VERDICT: CHANGE\nReal guidance.';
+const agentFile = (sid) => path.join(tmp, `edge-${sid}.jsonl`);
+const stopped = (sid, agentId, content, last) => {
+  fs.writeFileSync(agentFile(sid), content);
+  return edge(sid, 'subagent-stop', { agent_id: agentId, agent_type: 'rogue-advisor:advisor', agent_transcript_path: agentFile(sid), ...(last ? { last_assistant_message: last } : {}) });
+};
+async function answered(sid, content, { last, later } = {}) {
+  await edge(sid, 'pre-agent', agentUse(sid));
+  await edge(sid, 'post-agent', { ...agentUse(sid), ...inBackground('g' + sid) });
+  const stop = stopped(sid, 'g' + sid, content, last);
+  if (later) { await pause(600); fs.appendFileSync(agentFile(sid), later); }
+  await stop;
+  const st = stateOf(sid);
+  return { text: st.advice.length ? st.advice[0].text : null, failed: st.failedConsults || 0, open: await edge(sid, 'gate', edit) === null };
+}
+const isReal = (a) => a.text === REAL && a.open;
+const isNone = (a) => a.text === null && a.failed === 1 && !a.open;
+const [normal, lagging, arriving, cutOff, cutOffLast, halfWritten] = await Promise.all([
+  answered('e-normal', intro + agentLine({ type: 'text', text: REAL }, 'end_turn'), { last: REAL }),
+  answered('e-lagging', intro, { last: REAL }),
+  answered('e-arriving', intro, { later: agentLine({ type: 'text', text: REAL }) }),
+  answered('e-cutoff', intro),
+  answered('e-cutoff-last', intro, { last: INTRO + '\n' }),
+  answered('e-half', agentLine({ type: 'text', text: INTRO }, 'tool_use')),
+]);
+ok(isReal(normal), 'answer: the text after the last call is the answer');
+ok(isReal(lagging), 'answer: with a late transcript, the last message is used and not a text that came before a call');
+ok(isReal(arriving), 'answer: waits for the answer to reach the transcript');
+ok(isNone(cutOff), 'answer: a text before a call is not one when the advisor is cut off');
+ok(isNone(cutOffLast), 'answer: nor when the last message is that same text');
+ok(isNone(halfWritten), 'answer: nor when the call itself has not been written yet');
+
+const [emptyFront, savedFront, unknown, nameless] = await Promise.all([
+  (async (sid) => {
+    let closed;
+    await edge(sid, 'post-write', edit);
+    for (const k of [1, 2]) {
+      await edge(sid, 'pre-agent', agentUse('f' + k));
+      await edge(sid, 'post-agent', { ...agentUse('f' + k), ...inForeground('gf' + k, '\n') });
+      if (k === 1) closed = denied(await edge(sid, 'gate', edit));
+    }
+    const st = stateOf(sid);
+    return { closed, st, bypassed: await edge(sid, 'gate', edit) === null };
+  })('e-front'),
+  (async (sid) => {
+    await edge(sid, 'pre-agent', agentUse('s1'));
+    await stopped(sid, 'gs1', agentLine({ type: 'tool_use', name: 'SubagentHandback', input: { message: REAL } }));
+    await edge(sid, 'post-agent', { ...agentUse('s1'), ...inForeground('gs1', '') });
+    return { text: stateOf(sid).advice[0]?.text, open: await edge(sid, 'gate', edit) === null };
+  })('e-front-saved'),
+  (async (sid) => {
+    const wait = edge(sid, 'post-agent', { ...agentUse('u1'), ...inBackground('gu1') }, { ADVISOR_WAIT_MS: '10000' });
+    await pause(1000);
+    const during = await edge(sid, 'gate', edit);
+    await stopped(sid, 'gu1', agentLine({ type: 'text', text: REAL }));
+    return { during, said: (await wait)?.hookSpecificOutput.additionalContext, open: await edge(sid, 'gate', edit) === null };
+  })('e-unknown'),
+  (async (sid) => {
+    await edge(sid, 'pre-agent', agentUse('n1'));
+    const t = Date.now();
+    const said = await edge(sid, 'post-agent', { ...agentUse('n1'), ...inBackground(undefined) }, { ADVISOR_WAIT_MS: '10000' });
+    return { said, ms: Date.now() - t, closed: denied(await edge(sid, 'gate', edit)) };
+  })('e-nameless'),
+]);
+ok(emptyFront.closed && emptyFront.st.consults === 0 && emptyFront.st.wroteSinceConsult, 'foreground: a consultation with no answer is not a review');
+ok(emptyFront.st.failedConsults === 2 && emptyFront.bypassed, 'foreground: two in a row with no answer open the gate');
+ok(savedFront.text === REAL && savedFront.open, 'foreground: an empty result falls back to the transcript of the advisor');
+ok(denied(unknown.during) && unknown.during.hookSpecificOutput.permissionDecisionReason.includes(GATE_RUNNING), 'launch the plugin did not prepare: is still running, not a review');
+ok((unknown.said || '').includes('Real guidance.') && unknown.open, 'launch the plugin did not prepare: its answer is handed over and counts');
+ok(nameless.said === null && nameless.ms < 8000 && nameless.closed, 'launch with no agent id: nothing is claimed about it');
+const bypassReport = spawnSync(process.execPath, [path.join(scripts, 'report.mjs'), '--data', edgeData], { encoding: 'utf8' }).stdout;
+ok(/after 3 blocks or 2 consultations in a row with no answer: 1\n/.test(bypassReport), 'report: gives both reasons why a write was let through');
+
+console.log('State read while another hook writes it');
+// Starts a hook while the lock is taken, changes the state and only then lets go.
+async function whileLocked(sid, ev, extra, change) {
+  const lock = edgeState(sid) + '.lock';
+  fs.writeFileSync(lock, '');
+  const run = edge(sid, ev, extra);
+  await pause(1500);
+  change();
+  fs.rmSync(lock, { force: true });
+  return run;
+}
+const lockedLaunch = async (sid) => fs.readFileSync(packetOf(await whileLocked(sid, 'pre-agent', agentUse('l1'),
+  () => fs.writeFileSync(edgeState(sid), JSON.stringify({ advice: [{ toolUseId: 'z', moment: 'plan', text: 'WRITTEN UNDER THE LOCK', at: '2026-12-19T15:00:00Z' }] })))), 'utf8');
+const lockedRead = async (sid) => {
+  const own = { transcript_path: path.join(tmp, sid + '.jsonl') };
+  fs.copyFileSync(transcript, own.transcript_path);
+  const file = packetOf(await edge(sid, 'pre-agent', { ...agentUse('l2'), ...own }));
+  fs.appendFileSync(own.transcript_path, jsonl('x1', [{ type: 'text', text: 'WORDS THAT WERE LATE' }, agentCall('l2')]));
+  const saved = fs.readFileSync(edgeState(sid), 'utf8');
+  fs.writeFileSync(edgeState(sid), '{}');
+  await whileLocked(sid, 'pre-read', { ...readBy(file, ADVISOR), ...own }, () => fs.writeFileSync(edgeState(sid), saved));
+  return fs.readFileSync(file, 'utf8');
+};
+const [launchPacket, readPacket] = await Promise.all([lockedLaunch('e-lock-launch'), lockedRead('e-lock-read')]);
+ok(launchPacket.includes('WRITTEN UNDER THE LOCK'), 'launch: waits for the lock before it reads the state');
+ok(readPacket.includes('WORDS THAT WERE LATE'), 'read: waits for the lock before it reads the state');
+
+console.log('Consultation numbers');
+const [overlapping, atOnce, resumed] = await Promise.all([
+  (async (sid) => {
+    const files = [];
+    for (const k of [1, 2]) {
+      files.push(packetOf(await edge(sid, 'pre-agent', agentUse('k' + k))));
+      await edge(sid, 'post-agent', { ...agentUse('k' + k), ...inBackground('gk' + k) });
+    }
+    await stopped(sid, 'gk1', '{}\n');
+    files.push(packetOf(await edge(sid, 'pre-agent', agentUse('k3'))));
+    return files;
+  })('e-numbers'),
+  Promise.all([1, 2, 3].map((k) => edge('e-at-once', 'pre-agent', agentUse('p' + k)).then(packetOf))),
+  (async (sid) => {
+    fs.writeFileSync(edgeState(sid), JSON.stringify({ consults: 3 }));
+    return packetOf(await edge(sid, 'pre-agent', agentUse('o1')));
+  })('e-resumed'),
+]);
+ok(new Set(overlapping).size === 3, 'a failed consultation does not give its number to the next one');
+ok(new Set(atOnce).size === 3, 'consultations launched at once get different numbers');
+ok(resumed.includes('consultation-4-'), 'a session from an earlier version goes on from its count');
+
+console.log('Limit of the wait');
+const waitLimit = (value) => {
+  if (value === undefined) delete process.env.ADVISOR_WAIT_MS; else process.env.ADVISOR_WAIT_MS = value;
+  return options().answerWaitMs;
+};
+ok([undefined, '', ' ', '5m', '-1', 'Infinity'].every((v) => waitLimit(v) === 300000), 'is 5 minutes when it is unset or not a valid number');
+ok(waitLimit('0') === 0 && waitLimit('500') === 500, 'takes any other number, 0 included');
 
 const hooksJson = JSON.parse(fs.readFileSync(path.join(here, '..', 'hooks', 'hooks.json'), 'utf8'));
 const readHook = hooksJson.hooks.PreToolUse.find((h) => h.matcher === 'Read');
