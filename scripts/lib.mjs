@@ -64,6 +64,30 @@ export function statePath(sessionId) {
   return path.join(d, safeId(sessionId) + '.json');
 }
 
+// Hooks run as separate processes and some fire at once: hold this around every
+// read-change-write of the state. It gives up after a while rather than block.
+export function withStateLock(sessionId, fn) {
+  const lock = statePath(sessionId) + '.lock';
+  const sleep = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 4000;
+  let held = false;
+  while (!held && Date.now() < deadline) {
+    try {
+      fs.closeSync(fs.openSync(lock, 'wx'));
+      held = true;
+    } catch {
+      // A lock left behind by a killed hook expires.
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > 3000) fs.rmSync(lock, { force: true }); } catch { /* gone */ }
+      Atomics.wait(sleep, 0, 0, 20);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (held) fs.rmSync(lock, { force: true });
+  }
+}
+
 export function freshState() {
   return {
     consults: 0,

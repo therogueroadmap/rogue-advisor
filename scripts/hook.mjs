@@ -4,11 +4,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   readStdinJson, options, loadState, saveState, freshState, appendLog, emit, dataDir,
-  isAdvisorType, toolChangesState, parseMoment,
+  isAdvisorType, toolChangesState, parseMoment, withStateLock,
 } from './lib.mjs';
 import { parseTranscript, buildPacket, estimateTokens, fullRenderChars } from './condense.mjs';
 
 const AGENT = 'rogue-advisor:advisor';
+
+// A background consultation that never reports back stops counting after this.
+const PENDING_MAX_MS = 10 * 60 * 1000;
+// After this many consultations in a row with no answer, stop insisting.
+const MAX_FAILED = 2;
 
 // Accepts the English verdicts and their Spanish equivalents.
 const VERDICTS = { CONTINUE: 'CONTINUE', ADJUST: 'ADJUST', CHANGE: 'CHANGE', SEGUIR: 'CONTINUE', AJUSTAR: 'ADJUST', CAMBIAR: 'CHANGE' };
@@ -33,14 +38,14 @@ const sid = input.session_id || 'no-session';
 
 try {
   switch (event) {
-    case 'session-start': onSessionStart(); break;
-    case 'prompt': onPrompt(); break;
-    case 'gate': onGate(); break;
-    case 'post-write': onPostWrite(); break;
+    case 'session-start': withStateLock(sid, onSessionStart); break;
+    case 'prompt': withStateLock(sid, onPrompt); break;
+    case 'gate': withStateLock(sid, onGate); break;
+    case 'post-write': withStateLock(sid, onPostWrite); break;
     case 'pre-agent': await onPreAgent(); break;
-    case 'post-agent': onPostAgent(); break;
-    case 'subagent-stop': onSubagentStop(); break;
-    case 'stop': onStop(); break;
+    case 'post-agent': withStateLock(sid, onPostAgent); break;
+    case 'subagent-stop': await onSubagentStop(); break;
+    case 'stop': withStateLock(sid, onStop); break;
     default: break;
   }
 } catch (err) {
@@ -81,8 +86,21 @@ function onGate() {
   if (!toolChangesState(input.tool_name, input.tool_input)) return;
   const st = loadState(sid);
   if (consulted(st)) return;
-  if ((st.gateBlocks || 0) >= 3) {
-    // Escape hatch: after 3 blocks without a consultation, do not lock the session.
+  if (running(st)) {
+    // Not counted toward the escape hatch: the answer is still on its way.
+    emit({
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason:
+          'The advisor is still working and its verdict has not arrived yet. Wait for it, then repeat this write. There is no need to consult again.',
+      },
+    });
+    return;
+  }
+  if ((st.gateBlocks || 0) >= 3 || (st.failedConsults || 0) >= MAX_FAILED) {
+    // Escape hatch: after 3 blocks without a consultation, or an advisor that
+    // keeps failing, do not lock the session.
     appendLog({ type: 'gate_bypass', ts: new Date().toISOString(), session: sid, tool: input.tool_name });
     return;
   }
@@ -105,6 +123,7 @@ function onPostWrite() {
   const st = loadState(sid);
   st.wroteEver = true;
   st.wroteSinceConsult = true;
+  st.writeSeq = (st.writeSeq || 0) + 1;
   st.finalBlockIssued = false;
   saveState(sid, st);
 }
@@ -128,12 +147,11 @@ function packetDir() {
 async function onPreAgent() {
   const ti = input.tool_input || {};
   if (!isAdvisorType(ti.subagent_type)) return;
-  const st = loadState(sid);
-
   // The transcript is written asynchronously: a short pause helps the current
   // turn reach the disk.
   await new Promise((r) => setTimeout(r, 400));
   const { events, bytes } = parseTranscript(input.transcript_path);
+  const st = loadState(sid);
   const moment = parseMoment(ti.prompt) || autoMoment(st, events);
   const cwd = input.cwd || process.env.CLAUDE_PROJECT_DIR || null;
   const res = buildPacket({ events, moment, mode: opts.mode, cwd });
@@ -156,9 +174,13 @@ async function onPreAgent() {
     transcript_bytes: bytes, trimmed_sections: res.trimmed, packet_file: packetFile,
   });
 
-  st.pending = st.pending || {};
-  st.pending[input.tool_use_id || id] = { id, moment, dir, n };
-  saveState(sid, st);
+  // Loaded again: other hooks may have changed the state meanwhile.
+  withStateLock(sid, () => {
+    const now = loadState(sid);
+    now.pending = now.pending || {};
+    now.pending[input.tool_use_id || id] = { id, moment, dir, n, startedAt: Date.now() };
+    saveState(sid, now);
+  });
 
   const prompt = [
     `Advisor consultation. Moment: ${moment}.`,
@@ -203,14 +225,118 @@ function sumUsage(file) {
   return usage;
 }
 
-function onSubagentStop() {
+// Is a background consultation still expected to answer?
+function running(st) {
+  return Object.values(st.pending || {}).some((p) => p.agentId && Date.now() - p.startedAt < PENDING_MAX_MS);
+}
+
+// The advisor's answer as recorded in its own transcript: the SubagentHandback
+// report, or its last text when it did not use that tool.
+function readAdvice(file) {
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch { return { advice: '', toolUses: null, last: null }; }
+  let handback = '', text = '', toolUses = 0, last = null;
+  for (const line of raw.split('\n')) {
+    let o; try { o = JSON.parse(line); } catch { continue; }
+    const m = o.message;
+    if (o.type !== 'assistant' || !m) continue;
+    if (m.usage) last = m.usage;
+    for (const b of Array.isArray(m.content) ? m.content : []) {
+      if (b.type === 'text' && b.text) text = b.text;
+      if (b.type !== 'tool_use') continue;
+      if (b.name === 'SubagentHandback') handback = (b.input && b.input.message) || '';
+      else toolUses++;
+    }
+  }
+  return { advice: handback || text, toolUses, last };
+}
+
+async function onSubagentStop() {
   if (!isAdvisorType(input.agent_type)) return;
-  const usage = input.agent_transcript_path ? sumUsage(input.agent_transcript_path) : null;
-  if (!usage) return;
+  const file = input.agent_transcript_path;
+  if (!file) return;
+  let answer = readAdvice(file);
+  if (!answer.advice) {
+    // The transcript is written asynchronously.
+    await new Promise((r) => setTimeout(r, 400));
+    answer = readAdvice(file);
+  }
+  const usage = sumUsage(file);
+  withStateLock(sid, () => storeRun(answer, usage));
+}
+
+function storeRun(answer, usage) {
   const st = loadState(sid);
-  st.agentUsage = st.agentUsage || {};
-  st.agentUsage[input.agent_id] = usage;
+  const found = Object.entries(st.pending || {}).find(([, p]) => p.agentId === input.agent_id);
+  const last = answer.last;
+  const done = {
+    advice: answer.advice || input.last_assistant_message || '',
+    usage,
+    toolUses: answer.toolUses,
+    finalRequestTokens: last
+      ? ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'].reduce((t, k) => t + (last[k] || 0), 0)
+      : null,
+  };
+  if (found) {
+    const [key, pend] = found;
+    delete st.pending[key];
+    finishBackground(st, pend, done);
+  } else {
+    // PostToolUse has not run yet: keep the run for it.
+    st.agentUsage = st.agentUsage || {};
+    st.agentUsage[input.agent_id] = usage;
+    st.agentDone = st.agentDone || {};
+    st.agentDone[input.agent_id] = done;
+  }
   saveState(sid, st);
+}
+
+function finishBackground(st, pend, done) {
+  record(st, pend, {
+    advice: done.advice,
+    usage: done.usage,
+    resolvedModel: pend.resolvedModel,
+    durationMs: Date.now() - pend.startedAt,
+    toolUses: done.toolUses,
+    finalRequestTokens: done.finalRequestTokens,
+  });
+  // Without an answer there was no review: the gate stays closed. The count
+  // survives new prompts, which the hand-back itself triggers.
+  if (!done.advice) {
+    st.failedConsults = (st.failedConsults || 0) + 1;
+    return;
+  }
+  markConsulted(st);
+  st.wroteSinceConsult = (st.writeSeq || 0) !== pend.writeSeq;
+}
+
+function record(st, pend, run) {
+  const vm = run.advice.match(/(?:VERDICT|VEREDICTO):\s*(CONTINUE|ADJUST|CHANGE|SEGUIR|AJUSTAR|CAMBIAR)/i);
+  const verdict = vm ? VERDICTS[vm[1].toUpperCase()] : null;
+
+  let adviceFile = null;
+  if (pend && run.advice) {
+    adviceFile = path.join(pend.dir, `consultation-${pend.n}-${pend.moment}-answer.md`);
+    try { fs.writeFileSync(adviceFile, run.advice); } catch { adviceFile = null; }
+  }
+
+  appendLog({
+    type: 'result', id: pend ? pend.id : null, ts: new Date().toISOString(), session: sid,
+    moment: pend ? pend.moment : null, verdict,
+    changed_course_suggested: verdict ? verdict !== 'CONTINUE' : null,
+    resolved_model: run.resolvedModel || null, duration_ms: run.durationMs ?? null,
+    tool_uses: run.toolUses ?? null, final_request_tokens: run.finalRequestTokens ?? null,
+    run_usage: run.usage, advice_chars: run.advice.length, advice_file: adviceFile,
+  });
+}
+
+function markConsulted(st) {
+  st.consults = (st.consults || 0) + 1;
+  st.failedConsults = 0;
+  st.consultedSincePrompt = true;
+  st.lastConsultAt = new Date().toISOString();
+  st.pendingMoment = null;
+  st.gateBlocks = 0;
 }
 
 function onPostAgent() {
@@ -219,41 +345,39 @@ function onPostAgent() {
   const st = loadState(sid);
   const tr = input.tool_response || {};
   const pend = (st.pending || {})[input.tool_use_id] || null;
+
+  // A background launch carries no answer: SubagentStop brings it later.
+  if (pend && tr.agentId && (tr.isAsync || tr.status === 'async_launched')) {
+    Object.assign(pend, { agentId: tr.agentId, resolvedModel: tr.resolvedModel || null, writeSeq: st.writeSeq || 0 });
+    const done = st.agentDone && st.agentDone[tr.agentId];
+    if (done) {
+      delete st.pending[input.tool_use_id];
+      delete st.agentDone[tr.agentId];
+      delete st.agentUsage[tr.agentId];
+      finishBackground(st, pend, done);
+    }
+    saveState(sid, st);
+    return;
+  }
   if (pend) delete st.pending[input.tool_use_id];
 
   const advice = Array.isArray(tr.content)
     ? tr.content.map((b) => (b && b.text) || '').join('\n')
     : (typeof tr === 'string' ? tr : '');
-  const vm = advice.match(/(?:VERDICT|VEREDICTO):\s*(CONTINUE|ADJUST|CHANGE|SEGUIR|AJUSTAR|CAMBIAR)/i);
-  const verdict = vm ? VERDICTS[vm[1].toUpperCase()] : null;
 
   let usage = tr.agentId && st.agentUsage ? st.agentUsage[tr.agentId] : null;
   if (!usage && tr.agentId && input.transcript_path) {
     usage = sumUsage(input.transcript_path.replace(/\.jsonl$/, '') + `/subagents/agent-${tr.agentId}.jsonl`);
   }
   if (tr.agentId && st.agentUsage) delete st.agentUsage[tr.agentId];
+  if (tr.agentId && st.agentDone) delete st.agentDone[tr.agentId];
 
-  let adviceFile = null;
-  if (pend && advice) {
-    adviceFile = path.join(pend.dir, `consultation-${pend.n}-${pend.moment}-answer.md`);
-    try { fs.writeFileSync(adviceFile, advice); } catch { adviceFile = null; }
-  }
-
-  appendLog({
-    type: 'result', id: pend ? pend.id : null, ts: new Date().toISOString(), session: sid,
-    moment: pend ? pend.moment : null, verdict,
-    changed_course_suggested: verdict ? verdict !== 'CONTINUE' : null,
-    resolved_model: tr.resolvedModel || null, duration_ms: tr.totalDurationMs || null,
-    tool_uses: tr.totalToolUseCount ?? null, final_request_tokens: tr.totalTokens ?? null,
-    run_usage: usage, advice_chars: advice.length, advice_file: adviceFile,
+  record(st, pend, {
+    advice, usage, resolvedModel: tr.resolvedModel, durationMs: tr.totalDurationMs,
+    toolUses: tr.totalToolUseCount, finalRequestTokens: tr.totalTokens,
   });
-
-  st.consults = (st.consults || 0) + 1;
-  st.consultedSincePrompt = true;
-  st.lastConsultAt = new Date().toISOString();
+  markConsulted(st);
   st.wroteSinceConsult = false;
-  st.pendingMoment = null;
-  st.gateBlocks = 0;
   saveState(sid, st);
 }
 
@@ -262,6 +386,8 @@ function onStop() {
   if (!opts.enforce) return;
   const st = loadState(sid);
   if (!st.wroteSinceConsult) return;
+  if (running(st)) return; // its answer will wake the session
+  if ((st.failedConsults || 0) >= MAX_FAILED) return;
   if (st.finalBlockIssued || (st.finalBlocks || 0) >= 2) return; // do not insist
   st.finalBlockIssued = true;
   st.finalBlocks = (st.finalBlocks || 0) + 1;

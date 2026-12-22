@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+- Consultations that Claude Code runs in the background: the verdict, tokens and duration are now recorded when the advisor stops, and the write gate opens only once its answer has arrived.
+- A consultation that ends with no answer no longer counts as a review. After 2 in a row the plugin stops insisting.
+- Hooks that run at the same time no longer overwrite each other's session state.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { makeFixture } from './make-fixture.mjs';
 
@@ -149,6 +149,93 @@ const mark = spawnSync(process.execPath, [path.join(scripts, 'report.mjs'), '--d
 ok(mark.status === 0, 'records by hand whether it changed course');
 const rep2 = spawnSync(process.execPath, [path.join(scripts, 'report.mjs'), '--data', data], { encoding: 'utf8' });
 ok(rep2.stdout.includes('"changed course": 1 of 1'), 'the report counts the mark');
+
+console.log('Background consultation');
+const bgData = path.join(tmp, 'bg-data');
+const bgEnv = { ...env, CLAUDE_PLUGIN_DATA: bgData };
+const bgBase = { ...base, session_id: 'bg-session' };
+function bg(ev, extra) {
+  const x = spawnSync(process.execPath, [path.join(scripts, 'hook.mjs'), ev], { input: JSON.stringify({ ...bgBase, ...extra }), env: bgEnv, encoding: 'utf8' });
+  return x.stdout ? JSON.parse(x.stdout) : null;
+}
+const edit = { tool_name: 'Edit', tool_input: { file_path: '/x' } };
+const advisorInput = { subagent_type: 'rogue-advisor:advisor', prompt: 'moment: plan' };
+function launch(useId, agentId) {
+  bg('pre-agent', { tool_name: 'Agent', tool_use_id: useId, tool_input: advisorInput });
+  bg('post-agent', { tool_name: 'Agent', tool_use_id: useId, tool_input: advisorInput,
+    tool_response: { isAsync: true, status: 'async_launched', agentId, resolvedModel: 'claude-fable-5-2' } });
+}
+function finish(agentId, content) {
+  const file = path.join(subDir, `agent-${agentId}.jsonl`);
+  fs.writeFileSync(file, JSON.stringify({ type: 'assistant', message: { id: 'h1', content, usage: { input_tokens: 700, output_tokens: 30 } } }));
+  bg('subagent-stop', { agent_id: agentId, agent_type: 'rogue-advisor:advisor', agent_transcript_path: file });
+}
+const bgResults = () => {
+  try { return fs.readFileSync(path.join(bgData, 'log', 'consultations.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.type === 'result'); } catch { return []; }
+};
+const handback = (message) => [{ type: 'tool_use', name: 'SubagentHandback', input: { message } }];
+const denied = (o) => !!o && o.hookSpecificOutput.permissionDecision === 'deny';
+
+launch('bg1', 'agentbg1');
+ok(bgResults().length === 0, 'launch: logs no result yet');
+ok([1, 2, 3, 4].every(() => denied(bg('gate', edit))), 'gate: stays closed while the verdict is pending, with no bypass');
+finish('agentbg1', handback('VERDICT: ADJUST\nCheck the divisor.'));
+const got = bgResults()[0];
+ok(got && got.verdict === 'ADJUST' && got.advice_chars > 0, 'verdict: read from the SubagentHandback call');
+ok(got && got.run_usage && got.run_usage.total === 730 && got.resolved_model === 'claude-fable-5-2' && got.duration_ms >= 0, 'verdict: logs tokens, model and duration');
+ok(bg('gate', edit) === null, 'gate: opens once the verdict arrives');
+
+bg('post-write', edit);
+launch('bg2', 'agentbg2');
+ok(bg('stop', {}) === null, 'stop: lets the turn end while a consultation is running');
+bg('post-write', edit);
+finish('agentbg2', handback('VERDICT: CONTINUE'));
+const after = bg('stop', {});
+ok(after && after.decision === 'block', 'stop: a write made after the launch still needs a final review');
+
+bgBase.session_id = 'bg-empty';
+launch('bg3', 'agentbg3');
+finish('agentbg3', []);
+ok(denied(bg('gate', edit)), 'gate: stays closed when the advisor returns nothing');
+
+bgBase.session_id = 'bg-stale';
+launch('bg4', 'agentbg4');
+const stFile = path.join(bgData, 'state', 'bg-stale.json');
+const stale = JSON.parse(fs.readFileSync(stFile, 'utf8'));
+stale.pending.bg4.startedAt = Date.now() - 3600000;
+fs.writeFileSync(stFile, JSON.stringify(stale));
+ok([1, 2, 3].every(() => denied(bg('gate', edit))) && bg('gate', edit) === null, 'gate: a lost consultation does not lock the session');
+
+bgBase.session_id = 'bg-failing';
+for (const k of [1, 2]) {
+  bg('gate', edit);
+  launch(`fail${k}`, `agentfail${k}`);
+  finish(`agentfail${k}`, []);
+  bg('prompt', {});
+}
+ok(bg('gate', edit) === null, 'gate: gives up after two failed consultations, even across prompts');
+bg('post-write', edit);
+ok(bg('stop', {}) === null, 'stop: does not insist after two failed consultations');
+
+const bgAsync = (ev, extra) => new Promise((done) => {
+  const c = spawn(process.execPath, [path.join(scripts, 'hook.mjs'), ev], { env: bgEnv, stdio: ['pipe', 'ignore', 'inherit'] });
+  c.on('close', done);
+  c.stdin.end(JSON.stringify({ ...bgBase, ...extra }));
+});
+let clean = 0;
+for (let i = 0; i < 25; i++) {
+  bgBase.session_id = `bg-race-${i}`;
+  launch('race', `agentrace${i}`);
+  const file = path.join(subDir, `agent-agentrace${i}.jsonl`);
+  fs.writeFileSync(file, JSON.stringify({ type: 'assistant', message: { id: 'r', content: handback('VERDICT: CONTINUE') } }));
+  await Promise.all([
+    bgAsync('subagent-stop', { agent_id: `agentrace${i}`, agent_type: 'rogue-advisor:advisor', agent_transcript_path: file }),
+    bgAsync('prompt', {}),
+  ]);
+  const st = JSON.parse(fs.readFileSync(path.join(bgData, 'state', `bg-race-${i}.json`), 'utf8'));
+  if (st.consults === 1 && Object.keys(st.pending).length === 0) clean++;
+}
+ok(clean === 25, `state: simultaneous hooks do not overwrite each other (${clean} of 25)`);
 
 // Sample copies of the packets, to review by hand.
 const sample = path.join(here, 'sample-output');
