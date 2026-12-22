@@ -38,7 +38,9 @@ How to treat the guidance:
 - It carries serious weight. When a step fails in practice, or primary-source evidence contradicts a specific claim (the file says X, the documentation states Y), adapt. A passing self-test is not evidence that the guidance is wrong: it shows that the test does not check what the guidance is checking.
 - When data already retrieved points one way and the advisor points another, do not switch silently. State the conflict in the visible text of the response ("I found X, the advisor suggests Y, which constraint breaks the tie?") and consult once more with "moment: pivot" in that same response. The advisor reads that text in its packet; text inside the call is discarded.
 
-How to consult: the Agent tool with subagent_type "${AGENT}" and a prompt that contains only the moment, one of "moment: plan", "moment: stuck", "moment: pivot" or "moment: final". A hook builds the context and replaces the rest of the prompt, so no questions are added. The answer starts with VERDICT: CONTINUE, ADJUST or CHANGE, followed by short guidance.
+How to consult: the Agent tool with subagent_type "${AGENT}" and a prompt that contains only the moment, one of "moment: plan", "moment: stuck", "moment: pivot" or "moment: final". A hook builds the context and replaces the rest of the prompt, so no questions are added. The answer starts with VERDICT: CONTINUE, ADJUST or CHANGE, followed by short guidance.`;
+
+const ENFORCED = `
 
 A hook blocks the first write (Edit, Write or a state-changing command) until there has been a consultation, and stopping a task that made writes asks for a final consultation.`;
 
@@ -75,7 +77,7 @@ function onSessionStart() {
   if (input.source === 'startup' || input.source === 'clear') saveState(sid, freshState());
   else saveState(sid, st);
   if (opts.injectRules) {
-    emit({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: RULES } });
+    emit({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: opts.enforce ? RULES + ENFORCED : RULES } });
   }
 }
 

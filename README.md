@@ -8,8 +8,8 @@ A replacement for the Claude Code advisor: a reviewer on a stronger model than t
 |---|---|---|
 | Subagent | `agents/advisor.md` | Read-only reviewer (Read, Grep, Glob). Answers with `VERDICT: CONTINUE`, `ADJUST` or `CHANGE` and guidance of about 80 words. |
 | Rules | injected at session start, or `CLAUDE.advisor.md` | When to consult and how to treat the guidance, adapted from the blocks Anthropic publishes for its advisor tool. |
-| Write gate | `PreToolUse` hook | Denies the first write of the session (Edit, Write, MultiEdit, NotebookEdit or a state-changing command) until there has been a consultation. |
-| Final review | `Stop` hook | If there were writes since the last consultation, asks for a `moment: final` consultation before finishing. It asks only once. |
+| Write gate (off by default) | `PreToolUse` hook | Denies the first write of the session (Edit, Write, MultiEdit, NotebookEdit or a state-changing command) until there has been a consultation. |
+| Final review (off by default) | `Stop` hook | If there were writes since the last consultation, asks for a `moment: final` consultation before finishing. It asks only once. |
 | Condensed packet | `scripts/condense.mjs` | Reads the JSONL transcript and builds the context for the moment, with no model. |
 | Log and report | `scripts/report.mjs`, `report` skill | One line per consultation with tokens, moment and verdict, to compare condensed and full mode. |
 
@@ -19,7 +19,7 @@ A replacement for the Claude Code advisor: a reviewer on a stronger model than t
 2. The `PreToolUse` hook on Agent reads the transcript (`transcript_path`, which Claude Code passes to every hook), builds the packet with everything before that call and saves it in the session's scratchpad. Claude Code may not have written the response that makes the call yet. In that case this packet is a fallback, and the hook also saves the state of the repository.
 3. The hook replaces the prompt with a fixed one that holds the paths of the packet and of the full material, and sets the configured model. Any question the executor wrote is discarded: the advisor judges the evidence, not the executor's doubt.
 4. The advisor reads the packet, opens what was trimmed only when it needs to, and answers. If the packet was a fallback, a `PreToolUse` hook on that first Read rebuilds it, now with the executor's last words, before the Read goes through.
-5. The `SubagentStop` and `PostToolUse` hooks log the run's real tokens, its duration and the verdict. When Claude Code runs the advisor in the background, the launch returns with no answer, so the verdict is taken from the advisor's own transcript when it stops. The `PostToolUse` hook holds the session until then, for up to 5 minutes, so the executor gets the guidance in the same turn, as with the original advisor. Past that limit the consultation goes on in the background and its answer arrives later. Until the first answer arrives, writes stay blocked. A consultation that ends with no answer does not count as one.
+5. The `SubagentStop` and `PostToolUse` hooks log the run's real tokens, its duration and the verdict. When Claude Code runs the advisor in the background, the launch returns with no answer, so the verdict is taken from the advisor's own transcript when it stops. The `PostToolUse` hook holds the session until then, for up to 5 minutes, so the executor gets the guidance in the same turn, as with the original advisor. Past that limit the consultation goes on in the background and its answer arrives later. With the write gate on, writes stay blocked until the first answer arrives. A consultation that ends with no answer does not count as one.
 
 When the executor names no moment, the plugin uses the one a hook asked for (plan after a gate block, final after the stop hook) or infers it: no writes yet is plan; 2 or more errors in the last 8 results is stuck; otherwise pivot. Spanish names (`momento: atascado`, `cambio`) are accepted too.
 
@@ -63,8 +63,8 @@ The options show up at install time, in `/config` and with `/plugin configure`:
 |---|---|---|---|
 | `advisor_model` | `opus`, `fable`, `sonnet` | `opus` | The advisor's model. |
 | `packet_mode` | `condensed`, `full` | `condensed` | `full` passes the whole session untrimmed, to measure. |
-| `enforce` | on / off | on | Turns on the first-write gate and the final review. |
-| `gate_scope` | `session`, `prompt` | `session` | `prompt` asks for a consultation again after each of your messages. |
+| `enforce` | on / off | off | Turns on the first-write gate and the final review. |
+| `gate_scope` | `session`, `prompt` | `session` | Only with `enforce` on. `prompt` asks for a consultation again after each of your messages. |
 | `inject_rules` | on / off | on | Injects the timing rules at the start of each session. |
 | `max_words` | 40 to 400 | 100 | Soft limit of the guidance. The advisor is asked for 80% of it, as Anthropic recommends. |
 
@@ -74,13 +74,19 @@ The advisor only helps if it is stronger than the executor. Per the subagent doc
 
 The hook sets the model on every call, above the subagent's `model` field. If you turned on `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, that setting wins over the plugin.
 
+### Enforcing the consultation
+
+By default the main model decides when to consult, guided by the rules, as with the original advisor. It can skip a consultation. In a small comparison (two runs of each task in `claude -p`, Opus as the main model), neither this plugin nor the original was consulted for a one-line fix. For two new functions with tests, this one was consulted twice and the original once. Turn on `enforce` if that happens in tasks where a review would have helped.
+
+Its cost is extra consultations in simple tasks. Anthropic's documentation advises against a similar rule as a default for Opus, because it made Opus consult too much when the first action needed no planning. The gate also counts running the tests as a write, so the plan review can happen before the failure has been seen.
+
 ### Rules in CLAUDE.md instead of injected
 
 Injection at session start works with no setup. If you prefer the rules in sight, copy `CLAUDE.advisor.md` into the project's `CLAUDE.md` and turn off `inject_rules`, so they are not there twice.
 
 ### Turning it off for a while
 
-Set `enforce` off, or start Claude Code with `ADVISOR_DISABLE=1`. The subagent stays available for manual consultations.
+Start Claude Code with `ADVISOR_DISABLE=1`: no rules are injected and nothing is enforced. The subagent stays available for manual consultations.
 
 To keep the consultations but not hold the session, start Claude Code with `ADVISOR_WAIT_MS=0`. Any other value is the limit of the wait in milliseconds; the hook itself is cut off at 330 seconds.
 
@@ -121,7 +127,7 @@ Checked against the official Claude Code documentation (hooks, plugins, subagent
 - `Stop` blocks finishing with `decision: "block"`, and `SubagentStop` provides `agent_transcript_path`.
 - Plugin options reach the hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`.
 
-Tested: `test/run-tests.mjs` (113 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, earlier guidance and the report. `claude plugin validate` passes. The suite does not start on Windows as it is, because it imports the scripts by plain path. With those imports adapted, 112 pass there and one fails: it expects `/` in a path that Windows writes with `\`.
+Tested: `test/run-tests.mjs` (119 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, earlier guidance and the report. `claude plugin validate` passes. The suite does not start on Windows as it is, because it imports the scripts by plain path. With those imports adapted, 118 pass there and one fails: it expects `/` in a path that Windows writes with `\`.
 
 Run in real sessions, on Windows (the last one with Claude Code 2.1.354): the first-write gate, the prompt rewrite, plan and final consultations, the wait for their answers within the turn, packets rebuilt when the advisor opens them, the plan guidance in the final packet, and the log.
 
@@ -140,6 +146,7 @@ Not verified yet:
 - The original also saw the system prompt and tool definitions; this one sees the requests, reasoning, calls and results, plus the code if it opens it.
 - No advisor-side cache. The packet is what keeps each consultation cheaper.
 - The executor cannot ask it questions in the call, by design: the hook discards that text. To raise a conflict with earlier guidance, the executor states it in its visible response before consulting again, and the packet carries it.
+- The original never forces a consultation. This one can, with `enforce` on.
 - The write gate applies only to the main session, not inside other subagents.
 - If the executor still has not consulted after 3 blocks in a row, or 2 consultations in a row end with no answer, the write goes through and is logged, so the session never locks up.
 

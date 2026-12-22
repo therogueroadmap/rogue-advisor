@@ -1,5 +1,5 @@
 {
-  "description": "rogue-advisor: first-write gate, final review and condensed packet for the advisor subagent",
+  "description": "rogue-advisor: condensed packet for the advisor subagent, wait for its answer, and optional first-write gate and final review",
   "hooks": {
     "SessionStart": [
       {

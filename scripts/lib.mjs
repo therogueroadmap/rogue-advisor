@@ -37,13 +37,14 @@ export function options() {
     return v === undefined || v === '' ? d : v;
   };
   const bool = (v) => !(String(v).toLowerCase() === 'false' || v === '0' || v === false);
+  const disabled = env.ADVISOR_DISABLE === '1';
   const words = parseInt(get('max_words', '100'), 10);
   return {
     model: get('advisor_model', 'opus'),
     mode: get('packet_mode', 'condensed') === 'full' ? 'full' : 'condensed',
-    enforce: bool(get('enforce', 'true')) && env.ADVISOR_DISABLE !== '1',
+    enforce: bool(get('enforce', 'false')) && !disabled,
     scope: get('gate_scope', 'session') === 'prompt' ? 'prompt' : 'session',
-    injectRules: bool(get('inject_rules', 'true')),
+    injectRules: bool(get('inject_rules', 'true')) && !disabled,
     maxWords: Number.isFinite(words) ? Math.min(400, Math.max(40, words)) : 100,
   };
 }

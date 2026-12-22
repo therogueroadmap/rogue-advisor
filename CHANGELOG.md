@@ -10,6 +10,8 @@
 - The advisor did not see its own earlier guidance. Packets now carry its last 5 answers in the session, apart from the user's requests.
 
 ### Changed
+- `enforce` is off by default: the main model decides when to consult, as with the original advisor.
+- `ADVISOR_DISABLE=1` also leaves the rules out.
 - The session now waits for the advisor's answer, for up to 5 minutes, and the executor goes on with it in the same turn. `ADVISOR_WAIT_MS` changes the limit, and `0` turns the wait off.
 
 ### Added

@@ -89,7 +89,7 @@ console.log('Hooks end to end');
 const data = path.join(tmp, 'data');
 const scratch = path.join(tmp, 'scratch');
 fs.mkdirSync(scratch, { recursive: true });
-const env = { ...process.env, CLAUDE_PLUGIN_DATA: data, CLAUDE_PLUGIN_OPTION_ADVISOR_MODEL: 'fable', CLAUDE_PLUGIN_OPTION_MAX_WORDS: '100' };
+const env = { ...process.env, CLAUDE_PLUGIN_DATA: data, CLAUDE_PLUGIN_OPTION_ADVISOR_MODEL: 'fable', CLAUDE_PLUGIN_OPTION_MAX_WORDS: '100', CLAUDE_PLUGIN_OPTION_ENFORCE: 'true' };
 const base = { session_id: 'test-session-1', transcript_path: transcript, cwd: repo, scratchpad_dir: scratch };
 function hook(ev, extra) {
   const r = spawnSync(process.execPath, [path.join(scripts, 'hook.mjs'), ev], { input: JSON.stringify({ ...base, ...extra }), env, encoding: 'utf8' });
@@ -166,6 +166,22 @@ const mark = spawnSync(process.execPath, [path.join(scripts, 'report.mjs'), '--d
 ok(mark.status === 0, 'records by hand whether it changed course');
 const rep2 = spawnSync(process.execPath, [path.join(scripts, 'report.mjs'), '--data', data], { encoding: 'utf8' });
 ok(rep2.stdout.includes('"changed course": 1 of 1'), 'the report counts the mark');
+
+console.log('Without enforcement (the default)');
+const { CLAUDE_PLUGIN_OPTION_ENFORCE: _, ...looseEnv } = { ...env, CLAUDE_PLUGIN_DATA: path.join(tmp, 'loose-data') };
+const loose = (ev, extra, more = {}) => {
+  const x = spawnSync(process.execPath, [path.join(scripts, 'hook.mjs'), ev], { input: JSON.stringify({ ...base, session_id: 'loose', ...extra }), env: { ...looseEnv, ...more }, encoding: 'utf8' });
+  return x.stdout ? JSON.parse(x.stdout) : null;
+};
+const looseRules = loose('session-start', { source: 'startup' }).hookSpecificOutput.additionalContext;
+ok(looseRules.includes('Before substantive work') && !looseRules.includes('A hook blocks'), 'start: gives the rules without announcing a block');
+ok(hook('session-start', { source: 'resume' }).out.hookSpecificOutput.additionalContext.includes('A hook blocks'), 'start: announces the block when it is on');
+ok(loose('gate', { tool_name: 'Edit', tool_input: { file_path: '/x' } }) === null, 'gate: lets the first write through');
+loose('post-write', { tool_name: 'Edit', tool_input: { file_path: '/x' } });
+ok(loose('stop', {}) === null, 'stop: does not ask for a final review');
+ok(loose('session-start', { source: 'startup' }, { ADVISOR_DISABLE: '1' }) === null, 'ADVISOR_DISABLE: leaves the rules out too');
+const manifest = JSON.parse(fs.readFileSync(path.join(here, '..', '.claude-plugin', 'plugin.json'), 'utf8'));
+ok(manifest.userConfig.enforce.default === false, 'the manifest and the scripts share the default');
 
 console.log('Background consultation');
 const bgData = path.join(tmp, 'bg-data');
