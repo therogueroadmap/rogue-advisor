@@ -74,6 +74,14 @@ ok(buildPacket({ events: advised, moment: 'final', cwd: repo }).packet.includes(
 const waited = [...events, { kind: 'tool', id: 'old', name: 'Agent', input: {} }, { kind: 'result', id: 'old', text: given.text + '\nagentId: 1' }];
 ok(withAdvice(waited, [given]).filter((e) => (e.text || '').includes('EARLIER GUIDANCE')).length === 1, 'replaces the call result when the executor waited for it');
 
+console.log('Calls made in parallel');
+const call = (id, name, command) => ({ kind: 'tool', id, name, input: { command } });
+const failed = (tool, text) => ({ kind: 'result', id: tool.id, isError: true, text, tool });
+const [pa, pb, pc] = [call('pa', 'Bash', 'node --test'), call('pb', 'Read', 'calc.mjs'), call('pc', 'Bash', 'lint')];
+const together = [pa, pb, pc, { kind: 'result', id: 'pb', isError: false, text: 'fine', tool: pb }, failed(pc, 'LINT BROKE'), failed(pa, 'TEST BROKE')];
+const lines = buildPacket({ events: together, moment: 'final' }).packet.split('## Full walkthrough')[1].trim().split('\n').slice(1);
+ok(lines.join('|') === '- Bash: node --test|  ↳ ERROR: TEST BROKE|- Read: calc.mjs|- Bash: lint|  ↳ ERROR: LINT BROKE', 'each error goes under the call that failed');
+
 console.log('Command classification');
 const ro = ['ls -la', 'git status', 'git -C repo diff HEAD', 'cat a.txt | grep x', 'find . -name "*.ts"', 'node --version', 'rg foo src', 'git log --oneline -5', 'echo hola 2>&1', 'grep -r x . > /dev/null', 'Get-ChildItem'];
 const rw = ['npm install', 'rm -rf build', 'echo x > a.txt', 'git commit -m x', 'sed -i s/a/b/ f', 'find . -delete', 'mvn test', 'git push', 'ls && touch b', 'cat a | tee b', 'python3 script.py'];

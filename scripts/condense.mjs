@@ -254,7 +254,15 @@ function walkthrough(events, cutter, L, title = '## Session walkthrough') {
 }
 
 function compactList(events, title) {
-  const lines = events.map(oneLiner).filter(Boolean);
+  // Results of parallel calls arrive after all of them: put each error under its call.
+  const calls = new Set(events.filter((e) => e.kind === 'tool').map((e) => e.id));
+  const errors = new Map();
+  const rest = events.filter((e) => {
+    if (e.kind !== 'result' || !e.isError || !calls.has(e.id)) return true;
+    errors.set(e.id, e);
+    return false;
+  });
+  const lines = rest.flatMap((e) => (e.kind === 'tool' && errors.has(e.id) ? [e, errors.get(e.id)] : [e])).map(oneLiner).filter(Boolean);
   return lines.length ? `${title}\n${lines.join('\n')}\n` : '';
 }
 
