@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-28
+
+### Added
+- Plugin icon (`.claude-plugin/icon.png`), declared in `plugin.json`.
+
+### Changed
+- The README counts the 0.2.1 fix as seen in a real `claude -p` session, no longer only in tests.
+
 ## [0.2.1] - 2026-12-28
 
 ### Fixed
