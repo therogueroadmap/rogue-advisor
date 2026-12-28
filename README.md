@@ -151,14 +151,14 @@ Checked against the official Claude Code documentation (hooks, plugins, subagent
 
 Tested: `test/run-tests.mjs` (199 tests) builds a sample transcript and git repository, then checks the four packets, the command classification, the whole hook sequence, background consultations, late transcripts, answers that are late, cut off or missing, earlier guidance, the reports of background subagents and the log report. `claude plugin validate` passes. The whole suite passes on Windows with Node.js 24. It leaves the repository untouched; add `--write-samples` to regenerate `test/sample-output/`.
 
-Run in real sessions, on Windows (the last ones with Claude Code 2.1.358): the first-write gate, the prompt rewrite, plan and final consultations, the wait for their answers within the turn, packets rebuilt when the advisor opens them, the plan guidance in the final packet, the report of a background subagent in the packet, trimmed packets, the pivot moment, consultations that Claude Code runs in the foreground, and the log.
+Run in real sessions, on Windows (the last ones with Claude Code 2.1.358): the first-write gate, the prompt rewrite, plan and final consultations, the wait for their answers within the turn, packets rebuilt when the advisor opens them, the plan guidance in the final packet, the report of a background subagent in the packet, trimmed packets, the pivot moment, consultations that Claude Code runs in the foreground, their answers read from the advisor's transcript, and the log.
 
 Not verified yet:
 
 - **The JSONL transcript format** is not a public API, so a Claude Code update can change it. The reader follows the shape of API messages (text, thinking, tool_use and tool_result blocks) and skips what it does not recognize. In the real sessions reviewed, thinking blocks came empty: the executor's visible text is all the packet holds of its reasoning.
 - **Transcript lag**: Claude Code can hold back the response that calls the advisor for as long as the hook on that call runs, so the packet is completed when the advisor opens it. That second hook waits up to 2 seconds. If the response still does not show up, the advisor gets the fallback packet, without the executor's last words, and the log keeps `packet_complete: false`.
 - **The filter of the Read hook** (`Read(//**/consultation-*-packet.md)`) keeps Node from starting on every other Read. It was checked on Windows only. If it did not match on another system, fallback packets would not be rebuilt.
-- **Only in tests, not in a real session**: a write blocked while a consultation is running, the final review that the stop hook asks for, giving up after 2 failed consultations, the stuck moment, reading a foreground answer from the advisor's transcript (the 0.2.1 fix), a wait that reaches its limit, and a second consultation to settle a conflict.
+- **Only in tests, not in a real session**: a write blocked while a consultation is running, the final review that the stop hook asks for, giving up after 2 failed consultations, the stuck moment, a wait that reaches its limit, and a second consultation to settle a conflict.
 - **The wait** relies on Claude Code not going on until the hook ends while the subagent keeps running. Its documentation does not describe that use, so an update can change it. A permission prompt from the advisor during the wait has not been tried.
 - **Read permissions**: the packet goes to the session's scratchpad. If your version does not report one, it goes to the plugin's data folder, and the advisor might ask for permission to read it. If so, add the rule `Read(~/.claude/plugins/data/**)`.
 - **State-changing commands**: the list of read-only commands is a heuristic. When in doubt, a command counts as a write.
@@ -180,7 +180,7 @@ node scripts/condense.mjs <transcript.jsonl> --moment final --cwd <repo> --out o
 
 Transcripts live in `~/.claude/projects/<project-folder>/<session-id>.jsonl`.
 
-Version 0.2.1.
+Version 0.2.2.
 
 ## Status
 
