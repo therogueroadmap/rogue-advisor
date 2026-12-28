@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-28
+
+### Fixed
+- Consultations that Claude Code runs in the foreground, as it usually does in `claude -p`: the result only says that the report was delivered as a message, and the plugin took that notice for the advisor's answer. The log had no verdict, the next packets carried the notice instead of the earlier guidance, and a consultation with no report counted as a review. The report is now read from the advisor's transcript.
+
+### Changed
+- The README lists what has now been seen in real sessions: foreground consultations, trimmed packets and the pivot moment.
+
 ## [0.2.0] - 2026-12-22
 
 ### Fixed

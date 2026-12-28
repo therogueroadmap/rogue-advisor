@@ -21,6 +21,10 @@ const TRANSCRIPT_WAIT_MS = 1000;
 // How many of its earlier answers the advisor sees.
 const MAX_ADVICE = 5;
 
+// What Claude Code returns for a foreground subagent that handed its report back
+// as a message. It only points to the report, so it is never the answer.
+const HANDBACK_NOTICE = /^This agent's report was delivered to you as a message\b/;
+
 // Accepts the English verdicts and their Spanish equivalents.
 const VERDICTS = { CONTINUE: 'CONTINUE', ADJUST: 'ADJUST', CHANGE: 'CHANGE', SEGUIR: 'CONTINUE', AJUSTAR: 'ADJUST', CAMBIAR: 'CHANGE' };
 
@@ -323,7 +327,7 @@ function running(st) {
 // call is not an answer: those are returned apart, in `passing`.
 function readAdvice(file) {
   let raw;
-  try { raw = fs.readFileSync(file, 'utf8'); } catch { return { advice: '', passing: [], toolUses: null, last: null }; }
+  try { raw = fs.readFileSync(file, 'utf8'); } catch { return { advice: '', handedBack: false, passing: [], toolUses: null, last: null }; }
   let handback = '', text = '', toolUses = 0, last = null;
   const passing = [];
   for (const line of raw.split('\n')) {
@@ -344,7 +348,7 @@ function readAdvice(file) {
       else toolUses++;
     }
   }
-  return { advice: (handback || text).trim(), passing, toolUses, last };
+  return { advice: (handback || text).trim(), handedBack: !!handback.trim(), passing, toolUses, last };
 }
 
 async function onSubagentStop() {
@@ -373,6 +377,7 @@ function storeRun(answer, usage) {
   const last = answer.last;
   const done = {
     advice: answer.advice,
+    handedBack: answer.handedBack,
     passing: answer.passing,
     usage,
     toolUses: answer.toolUses,
@@ -490,7 +495,9 @@ function onPostAgent() {
   // Of an advisor that was cut off, the result can be a text that led to a call.
   const own = (tr.agentId && st.agentDone && st.agentDone[tr.agentId]) || (file && readAdvice(file)) || { advice: '', passing: [] };
   const said = returned.trim();
-  const advice = said && !own.passing.includes(said) ? said : own.advice;
+  // A report that was handed back is the answer, whatever the result says about it.
+  const usable = said && !own.handedBack && !own.passing.includes(said) && !HANDBACK_NOTICE.test(said);
+  const advice = usable ? said : own.advice;
 
   let usage = tr.agentId && st.agentUsage ? st.agentUsage[tr.agentId] : null;
   if (!usage && file) usage = sumUsage(file);
