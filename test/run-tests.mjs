@@ -637,6 +637,37 @@ ok(savedFront.text === REAL && savedFront.open, 'foreground: an empty result fal
 ok(denied(unknown.during) && unknown.during.hookSpecificOutput.permissionDecisionReason.includes(GATE_RUNNING), 'launch the plugin did not prepare: is still running, not a review');
 ok((unknown.said || '').includes('Real guidance.') && unknown.open, 'launch the plugin did not prepare: its answer is handed over and counts');
 ok(nameless.said === null && nameless.ms < 8000 && nameless.closed, 'launch with no agent id: nothing is claimed about it');
+// Claude Code hands the report over as a message, and the foreground result only points to it.
+const NOTICE = 'This agent\'s report was delivered to you as a message from "a1b2c3d4e5f6a7b8c" (its SubagentHandback call). Read it there; it is not repeated here.\n';
+const noticed = async (sid, { content, text = NOTICE, viaStop = true }) => {
+  const own = { transcript_path: path.join(tmp, sid + '.jsonl') };
+  fs.copyFileSync(transcript, own.transcript_path);
+  await edge(sid, 'pre-agent', { ...agentUse('h1'), ...own });
+  if (viaStop) await stopped(sid, 'gh1', content);
+  else {
+    fs.mkdirSync(path.join(tmp, sid, 'subagents'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, sid, 'subagents', 'agent-gh1.jsonl'), content);
+  }
+  await edge(sid, 'post-agent', { ...agentUse('h1'), ...own, ...inForeground('gh1', text) });
+  const st = stateOf(sid);
+  const open = await edge(sid, 'gate', edit) === null;
+  const next = fs.readFileSync(packetOf(await edge(sid, 'pre-agent', { ...agentUse('h2'), ...own })), 'utf8');
+  const result = fs.readFileSync(path.join(edgeData, 'log', 'consultations.jsonl'), 'utf8').trim().split('\n')
+    .map((l) => JSON.parse(l)).find((l) => l.type === 'result' && l.session === sid);
+  return { text: st.advice[0]?.text ?? null, failed: st.failedConsults || 0, open, next, verdict: result.verdict };
+};
+const handedBack = intro + agentLine(handback(REAL)[0]);
+const [viaStop, viaFile, reworded, noReport] = await Promise.all([
+  noticed('e-notice', { content: handedBack }),
+  noticed('e-notice-file', { content: handedBack, viaStop: false }),
+  noticed('e-notice-reworded', { content: handedBack, text: 'The report is in another message.' }),
+  noticed('e-notice-empty', { content: intro }),
+]);
+ok(isReal(viaStop) && viaStop.verdict === 'CHANGE', 'notice: the handed-back report is the answer, not the notice that points to it');
+ok(viaStop.next.includes('Real guidance.') && !viaStop.next.includes('was delivered to you as a message'), 'notice: the next packet holds the report');
+ok(isReal(viaFile), 'notice: the same when only the transcript of the advisor tells');
+ok(isReal(reworded), 'notice: the same if Claude Code words it in another way');
+ok(isNone(noReport) && noReport.verdict === null, 'notice: with no report behind it, there was no review');
 const bypassReport = spawnSync(process.execPath, [path.join(scripts, 'report.mjs'), '--data', edgeData], { encoding: 'utf8' }).stdout;
 ok(/after 3 blocks or 2 consultations in a row with no answer: 1\n/.test(bypassReport), 'report: gives both reasons why a write was let through');
 
