@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- The README reports a first measurement of the advice, over 203 final consultations in real sessions, and what it does not prove.
+
 ## [0.2.2] - 2026-12-28
 
 ### Added

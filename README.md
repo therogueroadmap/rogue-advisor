@@ -184,7 +184,9 @@ Version 0.2.2.
 
 ## Status
 
-Experimental. It works in tests and in real sessions, mostly with plan and final consultations. Whether the advice improves the result has not been measured. See what is not verified above.
+Experimental. It works in tests and in real sessions, mostly with plan and final consultations. See what is not verified above.
+
+In 203 final consultations from one user's real sessions (December 22 to 31, 2026), the advisor asked for changes in 78. Two independent LLM reviewers agreed that 48 of those 78 (62%) led to fixing a real defect, and that 10 were important. By one reviewer's count, eight of those 10 were in specs, plans, runbooks or other material written before execution, so they were fixed before being acted on. This is an early signal, not proof: there was no comparison group, so whether the final result is better than without the advisor has not been measured.
 
 ## License
 
