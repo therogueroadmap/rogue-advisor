@@ -184,7 +184,23 @@ Version 0.2.2.
 
 ## Status
 
-Experimental. It works in tests and in real sessions, mostly with plan and final consultations. Whether the advice improves the result has not been measured. See what is not verified above.
+Experimental. It works in tests and in real sessions, mostly with plan and final consultations. See what is not verified above.
+
+### A first measurement
+
+203 final consultations from one user's real sessions, December 22 to 31, 2026. The advisor asked for changes in 78 of them, and two independent LLM reviewers classified what happened next.
+
+| Outcome | Cases | Of the 78 that asked for changes | Of all 203 |
+|---|---|---|---|
+| A real defect was fixed, both reviewers agree | 48 | 62% | 24% |
+| The defect was important, both agree | 10 | 13% | 5% |
+| The defect was important, at least one says so | 23 | 29% | 11% |
+
+- **Where it helped most:** by one reviewer's count, 8 of the 10 important defects were in specs, plans, runbooks or other material written before execution, so they were fixed before being acted on.
+- **Agreement:** the reviewers agreed on whether there was a real defect in 95% of the cases, but much less on how important it was. That is why the table gives both counts.
+- **Cost:** about 90,000 tokens (mostly cache reads) and 15 seconds per consultation, at the median.
+
+This is an early signal, not proof. There was no comparison group, so whether the final result is better than without the advisor has not been measured. The consultations where the advisor asked for nothing were not checked for missed defects.
 
 ## License
 
